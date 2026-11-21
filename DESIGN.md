@@ -281,9 +281,11 @@ stands in for production, where descriptions are free text and rarely identical.
 **Options tested but not adopted:**
 - Boosting same-`industry` candidates at query time (+0.1 to cosine similarity): R-precision 0.94 → 0.96, city leak
   0.9% → 0.2%, and the no-description companies' same-industry cards 82% → 92%. It's cheap (one term in the
-  `ORDER BY`). Not adopted for now: visible panels are already right; `industry` is unvalidated upstream data and is
-  missing for 102 companies; and part of the gain is circular, because the benchmark's relevance grades come from
-  the same field. It's the first thing I'd try once real, non-duplicated descriptions are flowing, behind an A/B test
+  `ORDER BY`). **Not adopted, mainly because it hides companies with no industry.** They can never get the boost, so
+  they sink below every boosted candidate: 74 of the 102 vanish from every panel (never-shown overall 26 → 98), and
+  their average appearances fall from 3.9 to 0.4. That breaks "no lost companies". Also: visible panels are already
+  right, `industry` is unvalidated upstream data, and part of the gain is circular, because the benchmark's relevance
+  grades come from the same field. It's the first thing I'd try once real, non-duplicated descriptions are flowing, behind an A/B test
   on click-through.
 - Removing city names before embedding: +1 point R-precision for the multilingual models, but it depends on a list of
   this generator's 9 cities. Not worth that coupling.
