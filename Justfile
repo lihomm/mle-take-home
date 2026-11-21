@@ -21,3 +21,15 @@ publish:
 # Compare embedding models against the feed's ground truth (add --check for the regression gate).
 eval *args:
     uv run python -m eval.bakeoff {{args}}
+
+# Consume company-events into Postgres (Ctrl-C to stop; add `--drain 5` to exit once the queue is empty).
+consume *args:
+    uv run python -m similar.consumer {{args}}
+
+# Run all tests (integration tests need `just up`; they use their own database and queue).
+test *args:
+    uv run pytest {{args}}
+
+# Run only the tests that need no services.
+test-unit:
+    uv run pytest tests/unit
