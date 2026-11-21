@@ -230,6 +230,9 @@ with identical texts removed. That tests matching on meaning, which is what prod
 | **`paraphrase-multilingual-MiniLM-L12-v2`** | **0.94** | **77%** | **0.9%** | **0.88** |
 | `paraphrase-multilingual-mpnet-base-v2` (768-d) | 0.96 | 79% | 0.4% | 0.91 |
 | `potion-multilingual-128M` (static) | 0.75 | 50% | 2.0% | 0.80 |
+| `embeddinggemma-300m`, best of 3 prompts (768-d, 1.2 GB) | 0.88 | 62% | 1.1% | 0.82 |
+| `Qwen3-Embedding-0.6B` (quantised, with an instruction; 1 GB) | 0.69 | 75% | 9.8% | 0.77 |
+| `multilingual-e5-large` (`query:` prefix; 1024-d, 2.2 GB) | 0.61 | 33% | 0.0% | 0.75 |
 
 - **R-precision:** with R other variants of the same activity, the share of the top R that are those variants.
 - **City leak:** the share of the top 5 that share the query's city but not its activity.
@@ -241,19 +244,44 @@ from a different industry, pulled in by a shared city ("kindergarten in Ipoh" ne
 city and language, not by business. With MiniLM, the panel is the three Klang Valley cafés (English and Malay) and
 then a café in Kuantan. `tests/unit/test_embedding.py` encodes this failure as a test.
 
-**Where MiniLM still goes wrong (113 wrong results, 85% fewer):** mostly *parcel delivery* confused with freight,
-cold chain or packaging. The Malay word *bungkusan* means both "parcel" and "packaging".
+**Newer, larger models are worse here.** EmbeddingGemma, Qwen3-Embedding and multilingual-e5 are 3–10× larger and
+rank higher on public leaderboards, yet all score below MiniLM, mostly on cross-language matching. I gave each its
+documented prompt; that helped Gemma (0.83 → 0.88) but not enough. The likely reason: the `paraphrase-multilingual`
+models were trained on parallel sentences specifically so that a sentence and its translation land on the same
+vector, which is this feed's main difficulty. The newer models are tuned for search (a question finding a passage)
+and keep more of the language and wording. Leaderboard rank didn't transfer to this task; measuring did.
+
+**Where MiniLM still goes wrong (113 wrong results, 85% fewer than `bge-small-en`):** 71 come from one activity,
+parcel delivery. The *Malay* variants ("Penghantaran bungkusan ke seluruh Johor Bahru") are the weak spot. The model
+doesn't really understand the phrase, so it falls back on the city and ranks "phones in Johor Bahru" (25 errors),
+hotels and cafés in the same city above other parcel companies. Another 25 are parcel delivery next to freight or
+cold chain: same industry, arguably fine. Confusion with packaging (*bungkusan* also means "packaging") is only 5.
+
+**What users actually see is already perfect on this feed.** The benchmark above deliberately removes identical
+texts. On the real 4-card panels in the database, all 1,953 companies with a description get 4 cards of the same
+activity, and 97% have an identical-text twin first. So no change in this section would visibly improve a panel
+here, except for the 39 companies with no description: 82% of their cards are in the same industry. The benchmark
+stands in for production, where descriptions are free text and rarely identical.
 
 **Options tested but not adopted:**
+- Boosting same-`industry` candidates at query time (+0.1 to cosine similarity): R-precision 0.94 → 0.96, city leak
+  0.9% → 0.2%, and the no-description companies' same-industry cards 82% → 92%. It's cheap (one term in the
+  `ORDER BY`). Not adopted for now: visible panels are already right; `industry` is unvalidated upstream data and is
+  missing for 102 companies; and part of the gain is circular, because the benchmark's relevance grades come from
+  the same field. It's the first thing I'd try once real, non-duplicated descriptions are flowing, behind an A/B test
+  on click-through.
 - Removing city names before embedding: +1 point R-precision for the multilingual models, but it depends on a list of
   this generator's 9 cities. Not worth that coupling.
-- mpnet: +2 points, but twice the dimensions and a ~1 GB model.
+- mpnet: +2 points, but twice the dimensions and a ~1 GB model. Averaging MiniLM and mpnet: no better than mpnet.
+- Training a model on these labels: it would be training on the test set. With 169 template-generated texts, it
+  would learn the generator, not Malaysian business descriptions.
 
 **Limits:** the data is synthetic and template-generated, so these scores are an upper bound for real registry text.
 The labels are used only for evaluation, never as features. Ranking by `industry` and then scoring on industry would
 be circular.
 
-Reproduce: `just eval` prints this table and the mock panel for every model. `just eval --check` is the regression
+Reproduce: `just eval` prints this table and the mock panel for every model; the three larger models are not run by
+default (5.6 GB of downloads). Try one with `just eval --models google/embeddinggemma-300m` (without its prompt). `just eval --check` is the regression
 gate.
 
 ## 7. Latency
