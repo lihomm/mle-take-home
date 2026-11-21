@@ -33,9 +33,9 @@ curl -s localhost:8000/companies/SYN-001550/similar | jq
               "natureOfBusiness": "Operating cafes and coffee shops in the Klang Valley", "status": "active"},
   "similar": [
     {"registrationNumber": "SYN-000539", "companyName": "Seri Sejahtera Food Sdn. Bhd.", "industry": "Food & Beverage", "state": "Johor", "similarity": 1.0},
-    {"registrationNumber": "SYN-000263", "companyName": "Gemilang Delima Food Sdn. Bhd.", "industry": "Food & Beverage", "state": "Johor", "similarity": 0.9497},
     {"registrationNumber": "SYN-001650", "companyName": "Everbright Pacific Food Sdn. Bhd.", "industry": "Food & Beverage", "state": "Kuala Lumpur", "similarity": 0.9497},
-    {"registrationNumber": "SYN-000344", "companyName": "Harmoni Maju Kopi Sdn. Bhd.", "industry": "Food & Beverage", "state": "Kedah", "similarity": 0.8618}
+    {"registrationNumber": "SYN-000263", "companyName": "Gemilang Delima Food Sdn. Bhd.", "industry": "Food & Beverage", "state": "Johor", "similarity": 0.9497},
+    {"registrationNumber": "SYN-000463", "companyName": "Sinar Unity Kopi PLT", "industry": "Food & Beverage", "state": "Kuala Lumpur", "similarity": 0.8618}
   ]
 }
 ```
@@ -43,7 +43,7 @@ curl -s localhost:8000/companies/SYN-001550/similar | jq
 ### API
 
 `GET /companies/{registrationNumber}/similar?limit=4`: the company plus its most similar listed companies, most
-similar first (ties broken by registration number). `limit` is 1–20, default 4. The ID is normalised the same way as
+similar first (ties between identical descriptions are spread by a per-page hash, so the panel is stable). `limit` is 1–20, default 4. The ID is normalised the same way as
 the feed (`syn-001550` works).
 
 | Status | When | Body |

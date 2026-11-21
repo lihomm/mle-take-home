@@ -166,8 +166,11 @@ async def fetch_company(conn: AsyncConnection[DictRow], registration_number: str
     return Company(**row) if row else None
 
 
-# Exact cosine search (DESIGN.md §3.5, §7). Ties, which are common because many companies share a description,
-# are broken by registration number so the panel is stable between calls.
+# Exact cosine search (DESIGN.md §3.5, §7). Ties are the norm: 2,000 companies share about 200 descriptions, so most
+# panel slots go to identical-text twins. Breaking ties by registration number alone would hand every slot to the same
+# lowest-numbered twins and leave two thirds of companies in no panel at all. Hashing (page, candidate) spreads them
+# out, and stays fixed for a given page, so a panel doesn't reshuffle between loads. (Postgres's built-in hash: md5
+# measured the same spread at 10x the cost.)
 SIMILAR_SQL = """
 SELECT c.registration_number, c.company_name, c.industry, c.state,
        1 - (c.embedding <=> t.embedding) AS similarity
@@ -175,7 +178,7 @@ FROM companies t
 JOIN companies c ON c.registration_number <> t.registration_number
 WHERE t.registration_number = %(registration_number)s
   AND c.is_listed
-ORDER BY c.embedding <=> t.embedding, c.registration_number
+ORDER BY c.embedding <=> t.embedding, hashtextextended(c.registration_number, hashtext(t.registration_number))
 LIMIT %(limit)s
 """
 

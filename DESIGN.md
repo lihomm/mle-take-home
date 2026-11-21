@@ -16,9 +16,12 @@ measured with a script in this repo.
   multilingual model ranks the right businesses first **0.94** of the time against **0.42** for `bge-small-en`. The
   example panel in the brief reproduces exactly with `bge-small-en`, including its wrong Logistics card. Ours replaces
   that card with a café.
-- `GET /companies/{registrationNumber}/similar` runs an exact cosine search in pgvector: **p50 2.7 ms / p95 3.8 ms**
+- `GET /companies/{registrationNumber}/similar` runs an exact cosine search in pgvector: **p50 2.6 ms / p95 3.5 ms**
   end to end. Exact search is still about 5 ms at 10x, so no index is needed yet. At 100x, HNSW is needed, and so is a
   different query shape: the current one can't use the index (§8).
+- Most panel slots are ties between companies with identical descriptions. A per-page hashed tie-break spreads them,
+  so 1,966 of 1,992 listed companies appear in at least one panel. With a plain tie-break by registration number, only
+  678 did (§3.5).
 
 ## 1. What the feed actually contains
 
@@ -130,9 +133,18 @@ be needed once the schema has to change under live data.
 `GET /companies/{registrationNumber}/similar?limit=4`. The ID is normalised exactly like the feed's (strip,
 uppercase), and `limit` is 1–20 with a default of 4 (the panel). Response and error table: see the README.
 
-- **Ranking:** cosine distance, excluding the company itself and anything not `is_listed`. Ties, which are common
-  because many companies share a description, are broken by registration number, so a panel doesn't reshuffle
-  between page loads.
+- **Ranking:** cosine distance, excluding the company itself and anything not `is_listed`.
+- **Ties, and "no lost companies":** ties are the norm. 2,000 companies share about 200 descriptions, and 93% of all
+  top-4 slots go to a company with the *same* text as the page. My first tie-break, by registration number, was stable
+  but gave every slot to the same lowest-numbered twins: **1,314 of 1,992 listed companies appeared in no panel at
+  all**. That breaks the brief's "users expect to see it … in other companies' recommendations". I found it in a final
+  whole-system check, not in a unit test. The tie-break is now a hash of (page, candidate):
+  `hashtextextended(candidate, hashtext(page))`. It's still fixed per page, so a panel doesn't reshuffle between
+  loads, but different pages pick different twins. Never-shown companies: 1,314 → **26**; most appearances by one
+  company: 42 → 13. Match quality is unchanged, because only the order among equal distances moves. `md5` gave the
+  same spread but doubled the SQL time (1.2 → 2.4 ms); the built-in hash adds 0.1 ms. The remaining 26 are 6
+  companies with a description nobody else shares, and 20 in groups of up to 43 identical companies competing for 4
+  slots.
 - **Response:** the company itself (for the page header) plus, for each card, what the mock draws: name, industry,
   state and registration number for the link. `similarity` is cosine similarity, a ranking signal and not a
   probability.
@@ -159,7 +171,7 @@ Where the brief is silent I made a call. Each one is cheap to reverse, and the "
 
 ## 5. Testing
 
-`just test` runs **99 tests** (about 70 s). `just test-unit` runs the 53 that need no services. Integration tests use
+`just test` runs **100 tests** (about 70 s). `just test-unit` runs the 53 that need no services. Integration tests use
 their own database and queue (`companies_test`, `company-events-test`), so they never touch the demo data.
 
 - **Parser** (`tests/unit/test_events.py`): one case per row of §1, mostly real lines copied from the feed, plus a
@@ -175,12 +187,14 @@ their own database and queue (`companies_test`, `company-events-test`), so they 
   exactly once and every bad copy was recorded.
 - **Failure handling** (`tests/unit/test_consumer.py`): Postgres down means retry without acking; a bad message is
   quarantined and acked; an unexpected error is requeued once, then quarantined.
-- **API contract** (`tests/integration/test_api.py`): the README company's panel, ordering and tie-breaks, ID
+- **API contract** (`tests/integration/test_api.py`): the README company's panel, ordering, coverage (at most 2% of
+  listed companies may be missing from every panel; it fails with the old tie-break), ID
   normalisation, struck-off companies never appearing in any of their peers' panels, the fallback companies,
   clicking through 25 cards, every error code, and 503 when the database is unreachable.
 - **Mutation checks:** to show the tests can fail, I removed or weakened each guard by hand and confirmed a test
   catches it: the newer-only guard, the strike-off guard, the tie rule, undated-as-`now()`, the struck-off filter,
-  self-exclusion and the tie-break. This found two real problems:
+  self-exclusion and the tie-break. This found two real problems (a third, the tie-break coverage problem in §3.5,
+  came from checking the loaded database against the brief's requirements):
   - The first suite still **passed with the SQL newer-only guard deleted**, because the Python pre-check was doing
     the job. Hence the pre-check switch in the tests.
   - Two edge cases were untested: a late, older strike-off moving `struck_off_at` backwards, and an undated upsert
@@ -249,10 +263,11 @@ a laptop that is also running Postgres, RabbitMQ and the load generator.
 
 | Concurrency | p50 | p95 | p99 | Throughput |
 |---|---|---|---|---|
-| 1 | 2.7 ms | 3.8 ms | 4.7 ms | 347 req/s |
-| 10 | 6.3 ms | 38.7 ms | 83.2 ms | 850 req/s |
+| 1 | 2.6 ms | 3.5 ms | 4.2 ms | 361 req/s |
+| 10 | 6.4 ms | 42.0 ms | 91.0 ms | 812 req/s |
 
-The SQL takes 1.7 ms (`EXPLAIN ANALYZE`: a sequential scan of 1,992 rows plus a top-N heapsort). The rest is HTTP,
+The SQL takes about 1.3 ms (a sequential scan of 1,992 rows plus a top-N heapsort; 500 random companies, timed
+from the client). The rest is HTTP,
 JSON and Python. The tail at concurrency 10 is one Python worker sharing the CPU with everything else, not Postgres.
 In production, run several workers.
 
@@ -272,7 +287,7 @@ exact search with an HNSW index (m=16, ef_construction=64). Recall@10 is measure
   exact search with perfect recall, which meant the index was never used. `EXPLAIN` confirmed it: the service's query
   shape (a self-join, plus the `registration_number` tie-break in `ORDER BY`) forces a full scan. The index-friendly
   shape takes the query vector from a scalar subquery and orders by distance alone. It would become two stages: HNSW
-  picks candidates, then an outer query sorts them by `(distance, registration_number)`. With approximate search,
+  picks candidates, then an outer query sorts them by `(distance, tie-break hash)`. With approximate search,
   the order among tied companies at the cut-off is best effort. The benchmark now asserts that the plan uses the
   index, so this can't silently regress.
 - **Index settings:** use `hnsw.iterative_scan` (pgvector 0.8) so filtering out struck-off companies doesn't shrink
@@ -298,6 +313,9 @@ that company or one of its neighbours changes.
 - **The two-stage HNSW query (§8):** needed only past roughly 100k companies.
 - **Fallback quality:** the 39 companies with no description use industry + name. Their match quality isn't
   measured, and the 4 with neither field get name-only matches.
+- **Exposure:** 26 listed companies still appear in no panel (§3.5). Guaranteeing every company a slot would need
+  exposure-aware allocation (e.g. rotating twins per day). Whether that's wanted is a product question for lead
+  generation.
 - **Location:** rerank by `state` or distance as a separate signal, rather than letting the city in the text decide.
 - **Operations:** a tool to replay quarantined events after a fix; a real migration tool for schema changes.
 - **Deployment:** container images for the consumer and the API. Today they run with `uv`.
@@ -311,7 +329,7 @@ What would page someone, and what would only go on a dashboard. Each signal come
 | Signal | Source | Alert when |
 |---|---|---|
 | Panel availability: share of `/similar` responses that aren't 5xx | API middleware counter by status | < 99.5% over 10 min |
-| Panel latency p95 | API histogram | > 50 ms over 10 min (measured today: 3.8 ms) |
+| Panel latency p95 | API histogram | > 50 ms over 10 min (measured today: 3.5 ms) |
 | Consumer lag: messages ready in `company-events`, and age of the oldest | RabbitMQ management API | > 5 min behind the source |
 | Consumer stuck: database retries in a row (`database unavailable` log) | consumer counter | retrying > 2 min |
 | Rejected events by reason (`rejected_events.reason`) | SQL / consumer counter | a reason's rate jumps vs its 7-day baseline: the upstream feed changed shape |
@@ -322,6 +340,7 @@ Dashboard-only, for slow-moving quality signals:
 - The share of fallback embeddings, which rises if the registry stops sending descriptions.
 - The embedding cache hit rate, which shows whether description text is changing.
 - The distribution of top-1 similarity: a drop means panels are getting weaker matches.
+- Coverage: the share of listed companies that appear in at least one panel (98.7% today), a nightly batch query.
 - `just eval --check` in CI, so a model or text-cleaning change that hurts quality fails the build before it ships.
 
 Tracing a single message from queue to row would reuse the AMQP `message_id`, which is already stored on rejected

@@ -59,15 +59,29 @@ def test_panel_for_the_readme_company(client):
     similar = body["similar"]
     assert len(similar) == 4
     assert set(similar[0]) == {"registrationNumber", "companyName", "industry", "state", "similarity"}
-    assert similar[0]["registrationNumber"] == "SYN-000539"  # identical description: the README mock's first card
+    assert similar[0]["similarity"] == pytest.approx(1.0)  # an identical description comes first, as in the mock
     assert all(s["industry"] == "Food & Beverage" for s in similar)  # no Logistics card (DESIGN.md §6)
 
 
-def test_ordering_is_by_similarity_then_registration_number(client):
+def test_ordering_is_most_similar_first(client):
     similar = client.get("/companies/SYN-001550/similar?limit=20").json()["similar"]
-    keys = [(-s["similarity"], s["registrationNumber"]) for s in similar]
-    assert keys == sorted(keys)
+    scores = [s["similarity"] for s in similar]
+    assert scores == sorted(scores, reverse=True)
     assert "SYN-001550" not in {s["registrationNumber"] for s in similar}
+
+
+def test_every_company_gets_shown_somewhere(client):
+    """The brief: a company in the feed should appear in other companies' recommendations. Most panel slots are ties
+    between identical descriptions; a fixed tie-break (e.g. by registration number) gave the same few twins every slot
+    and left 1,314 of 1,992 companies in no panel at all (DESIGN.md §3.5)."""
+    with psycopg.connect(API_DATABASE_URL) as conn:
+        pages = [r[0] for r in conn.execute("SELECT registration_number FROM companies WHERE company_name IS NOT NULL")]
+        listed = {r[0] for r in conn.execute("SELECT registration_number FROM companies WHERE is_listed")}
+        shown = set()
+        for reg in pages:
+            rows = conn.execute(db.SIMILAR_SQL, {"registration_number": reg, "limit": 4}).fetchall()
+            shown.update(r[0] for r in rows)
+    assert len(listed - shown) <= 0.02 * len(listed)  # measured: 26 of 1,992
 
 
 def test_same_request_gives_same_panel(client):
