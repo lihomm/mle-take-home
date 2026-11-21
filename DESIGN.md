@@ -287,9 +287,24 @@ stands in for production, where descriptions are free text and rarely identical.
   on click-through.
 - Removing city names before embedding: +1 point R-precision for the multilingual models, but it depends on a list of
   this generator's 9 cities. Not worth that coupling.
-- mpnet: +2 points R-precision and clearly better across languages (99% vs 88%), but 4.5× the model size (1 GB) and
-  twice the dimensions, so twice the storage and search work per row. On this feed's visible panels it changes
-  nothing (they're already all same-activity). Averaging MiniLM and mpnet: no better than mpnet.
+- **mpnet** (the trade-off I weighed hardest): +2 points R-precision and clearly better across languages (99% vs
+  88%), with no visible change on this feed. Measured costs: model 1 GB vs 0.22 GB, peak RAM 1.9 GB vs 0.8 GB,
+  5.2 ms vs 2.9 ms to embed one description, load 1.6 s vs 0.4 s. Naively it also makes search **5× slower**
+  (5.1 ms vs 1.0 ms on 1,992 rows): a `vector(768)` is 3 KB, above Postgres's ~2 KB limit for storing a value inside
+  the row, so every vector is stored out of line (TOAST) and fetched separately during the scan. `halfvec(768)`
+  (16-bit) stays in the row and searches in 0.94 ms. So the upgrade path is mpnet + `halfvec`, and what it really
+  costs is RAM, embedding time and download size. I kept MiniLM: the gain doesn't show on this feed, and the
+  industry boost below closes most of the gap. I'd revisit it with real free-text descriptions.
+- **Half precision (`halfvec`) for MiniLM:** identical scores to 3 decimals and half the storage. Not needed at this
+  size, but free at 100x (§8).
+- **Embedding post-processing** (unsupervised, no labels): centring the vectors gives +1 point cross-language;
+  removing the top principal components ("all-but-the-top") *hurts* (R-precision 0.94 → 0.86 with one removed).
+  Those components carry business meaning, not language: none correlates with English vs Malay above 0.17, so there
+  is no single "language direction" to remove. Centring each language separately helps more (cross-language 88% →
+  92%, even with the true language labels), but needs a language detector. Not worth it.
+- **Putting the industry in the text** (`"Retail: Mini market…"`): cross-language 94%, but R-precision only 0.94
+  and the industry gets baked into the vector, so a changed industry means re-embedding. The query-time boost is
+  cleaner. Averaging MiniLM and mpnet: no better than mpnet.
 - Training a model on these labels: it would be training on the test set. With 169 template-generated texts, it
   would learn the generator, not Malaysian business descriptions.
 
