@@ -1,7 +1,7 @@
 """Parser tests. Most inputs are real lines copied from data/feed.jsonl, one per data-quality issue in DESIGN.md §1."""
 
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -20,7 +20,7 @@ FEED = Path(__file__).resolve().parents[2] / "data" / "feed.jsonl"
 
 
 def utc(*args) -> datetime:
-    return datetime(*args, tzinfo=timezone.utc)
+    return datetime(*args, tzinfo=UTC)
 
 
 # --- valid events ---------------------------------------------------------------------------------------------------
@@ -39,7 +39,9 @@ def test_clean_upsert():
 
 
 def test_struck_off():
-    line = '{"type": "company-struck-off", "registrationNumber": "SYN-001722", "updatedAt": "2026-08-14T16:54:43+08:00"}'
+    line = (
+        '{"type": "company-struck-off", "registrationNumber": "SYN-001722", "updatedAt": "2026-08-14T16:54:43+08:00"}'
+    )
     assert parse(line) == StruckOff("SYN-001722", utc(2026, 8, 14, 8, 54, 43))
 
 
@@ -51,7 +53,9 @@ def test_registration_number_is_normalised(raw):
 
 def test_undated_upsert_is_accepted_with_no_time():
     # Line 56: a placeholder that may only create a company, never overwrite one (DESIGN.md §3.1).
-    event = parse('{"type": "company-upserted", "registrationNumber": "SYN-000829", "data": {"companyName": "Unknown"}}')
+    event = parse(
+        '{"type": "company-upserted", "registrationNumber": "SYN-000829", "data": {"companyName": "Unknown"}}'
+    )
     assert event.updated_at is None
     assert event.company_name == "Unknown"
     assert event.nature_of_business is None
@@ -109,14 +113,35 @@ def test_struck_off_without_time_is_rejected():
     ("line", "reason"),
     [
         ("null", "not_an_object"),
-        ('{"type": "company-upserted", "registrationNumber": "SYN-000509", "updatedAt": "2026-08-14T09:15:13+08:00", "data": {"companyName": "Bes', "invalid_json"),
+        (
+            '{"type": "company-upserted", "registrationNumber": "SYN-000509", "updatedAt": "2026-08-14T09:15:13+08:00", "data": {"companyName": "Bes',
+            "invalid_json",
+        ),
         # Integer registration number with junk data, NEWER than the real SYN-001756 record: coercing it would overwrite it.
-        ('{"type": "company-upserted", "registrationNumber": 1756, "updatedAt": "2026-08-14T13:33:08+08:00", "data": {"companyName": "X", "natureOfBusiness": "Trading", "state": "Perak", "industry": "Retail"}}', "bad_registration_number"),
-        ('{"type": "company-upserted", "updatedAt": "2026-08-14T09:20:07+08:00", "data": {"companyName": "No Reg Sdn. Bhd."}}', "bad_registration_number"),
-        ('{"type": "company-upserted", "registrationNumber": "SYN-000175", "updatedAt": "2026-08-14T09:17:46+08:00"}', "missing_or_invalid_data"),
-        ('{"type": "company-upserted", "registrationNumber": "SYN-000001", "updatedAt": "2026-08-14T09:00:00+08:00", "data": "companyName=Foo; state=Perak"}', "missing_or_invalid_data"),
-        ('{"type": "company-renamed", "registrationNumber": "SYN-000001", "updatedAt": "2026-08-14T09:00:00+08:00"}', "unknown_type"),
-        ('{"type": "company-upserted", "registrationNumber": "SYN-000001", "updatedAt": "2026-08-14T09:00:00+08:00", "data": {"companyName": "  "}}', "missing_company_name"),
+        (
+            '{"type": "company-upserted", "registrationNumber": 1756, "updatedAt": "2026-08-14T13:33:08+08:00", "data": {"companyName": "X", "natureOfBusiness": "Trading", "state": "Perak", "industry": "Retail"}}',
+            "bad_registration_number",
+        ),
+        (
+            '{"type": "company-upserted", "updatedAt": "2026-08-14T09:20:07+08:00", "data": {"companyName": "No Reg Sdn. Bhd."}}',
+            "bad_registration_number",
+        ),
+        (
+            '{"type": "company-upserted", "registrationNumber": "SYN-000175", "updatedAt": "2026-08-14T09:17:46+08:00"}',
+            "missing_or_invalid_data",
+        ),
+        (
+            '{"type": "company-upserted", "registrationNumber": "SYN-000001", "updatedAt": "2026-08-14T09:00:00+08:00", "data": "companyName=Foo; state=Perak"}',
+            "missing_or_invalid_data",
+        ),
+        (
+            '{"type": "company-renamed", "registrationNumber": "SYN-000001", "updatedAt": "2026-08-14T09:00:00+08:00"}',
+            "unknown_type",
+        ),
+        (
+            '{"type": "company-upserted", "registrationNumber": "SYN-000001", "updatedAt": "2026-08-14T09:00:00+08:00", "data": {"companyName": "  "}}',
+            "missing_company_name",
+        ),
         (b"\xff\xfe", "invalid_json"),
     ],
 )
@@ -147,8 +172,14 @@ def test_clean_description(raw, expected):
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
-    [("KUALA LUMPUR", "Kuala Lumpur"), ("pulau pinang", "Pulau Pinang"), ("Negeri Sembilan", "Negeri Sembilan"),
-     ("Atlantis", "Atlantis"), (None, None), ("", None)],
+    [
+        ("KUALA LUMPUR", "Kuala Lumpur"),
+        ("pulau pinang", "Pulau Pinang"),
+        ("Negeri Sembilan", "Negeri Sembilan"),
+        ("Atlantis", "Atlantis"),
+        (None, None),
+        ("", None),
+    ],
 )
 def test_canonical_state(raw, expected):
     assert canonical_state(raw) == expected
@@ -166,11 +197,38 @@ def test_whole_feed_parses_into_the_expected_mix():
         except InvalidEvent as e:
             rejected[e.reason] += 1
 
-    assert rejected == {"bad_registration_number": 10, "missing_or_invalid_data": 9, "not_an_object": 6, "invalid_json": 5}
+    assert rejected == {
+        "bad_registration_number": 10,
+        "missing_or_invalid_data": 9,
+        "not_an_object": 6,
+        "invalid_json": 5,
+    }
     assert len(events) == 2518 - 30
     assert len({e.registration_number for e in events}) == 2000
     assert sum(isinstance(e, StruckOff) for e in events) == 8
     assert sum(e.updated_at is None for e in events) == 7
     upserts = [e for e in events if isinstance(e, Upsert)]
-    assert all(e.state is None or e.state in {"Johor", "Kedah", "Kelantan", "Melaka", "Negeri Sembilan", "Pahang", "Perak", "Perlis", "Pulau Pinang", "Sabah", "Sarawak", "Selangor", "Terengganu", "Kuala Lumpur", "Labuan", "Putrajaya"} for e in upserts)
+    assert all(
+        e.state is None
+        or e.state
+        in {
+            "Johor",
+            "Kedah",
+            "Kelantan",
+            "Melaka",
+            "Negeri Sembilan",
+            "Pahang",
+            "Perak",
+            "Perlis",
+            "Pulau Pinang",
+            "Sabah",
+            "Sarawak",
+            "Selangor",
+            "Terengganu",
+            "Kuala Lumpur",
+            "Labuan",
+            "Putrajaya",
+        }
+        for e in upserts
+    )
     assert max(len(e.nature_of_business or "") for e in upserts) < 100

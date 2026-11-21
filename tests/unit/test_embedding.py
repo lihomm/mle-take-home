@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -8,13 +8,22 @@ from similar.events import Upsert
 
 
 def upsert(**overrides) -> Upsert:
-    fields = dict(registration_number="SYN-001869", updated_at=datetime(2026, 8, 14, tzinfo=timezone.utc),
-                  company_name="Seri Golden Plastik PLT", nature_of_business=None, industry="Manufacturing", state="Perak")
+    fields = dict(
+        registration_number="SYN-001869",
+        updated_at=datetime(2026, 8, 14, tzinfo=UTC),
+        company_name="Seri Golden Plastik PLT",
+        nature_of_business=None,
+        industry="Manufacturing",
+        state="Perak",
+    )
     return Upsert(**fields | overrides)
 
 
 def test_description_is_embedded_when_present():
-    assert embedding_text(upsert(nature_of_business="Boutique hotel in Penang")) == ("Boutique hotel in Penang", "description")
+    assert embedding_text(upsert(nature_of_business="Boutique hotel in Penang")) == (
+        "Boutique hotel in Penang",
+        "description",
+    )
 
 
 def test_fallback_uses_industry_and_name():
@@ -42,11 +51,13 @@ def test_vectors_are_unit_length_and_384_wide(embedder):
 
 def test_translation_beats_shared_city(embedder):
     """The failure that ruled out bge-small-en (DESIGN.md §6): business must outweigh language and city."""
-    cafe_en, cafe_ms, parcel_en = embedder.embed([
-        "Operating cafes and coffee shops in the Klang Valley",
-        "Mengusahakan kedai kopi dan kafe di Penang",
-        "Last-mile parcel delivery across the Klang Valley",
-    ])
+    cafe_en, cafe_ms, parcel_en = embedder.embed(
+        [
+            "Operating cafes and coffee shops in the Klang Valley",
+            "Mengusahakan kedai kopi dan kafe di Penang",
+            "Last-mile parcel delivery across the Klang Valley",
+        ]
+    )
     assert cafe_en @ cafe_ms > cafe_en @ parcel_en
 
 

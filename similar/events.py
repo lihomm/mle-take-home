@@ -7,14 +7,28 @@ The registry feed is unvalidated (see DESIGN.md §1). `parse` either returns a c
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 MYT = timezone(timedelta(hours=8))  # DESIGN.md A1: timestamps without an offset are Malaysia time
 REGISTRATION_RE = re.compile(r"^SYN-\d{6}$")
 
 STATES = [
-    "Johor", "Kedah", "Kelantan", "Melaka", "Negeri Sembilan", "Pahang", "Perak", "Perlis", "Pulau Pinang", "Sabah",
-    "Sarawak", "Selangor", "Terengganu", "Kuala Lumpur", "Labuan", "Putrajaya",
+    "Johor",
+    "Kedah",
+    "Kelantan",
+    "Melaka",
+    "Negeri Sembilan",
+    "Pahang",
+    "Perak",
+    "Perlis",
+    "Pulau Pinang",
+    "Sabah",
+    "Sarawak",
+    "Selangor",
+    "Terengganu",
+    "Kuala Lumpur",
+    "Labuan",
+    "Putrajaya",
 ]
 _STATE_BY_KEY = {s.casefold(): s for s in STATES}
 
@@ -90,14 +104,16 @@ def parse_registration_number(value) -> str:
 
 
 def parse_timestamp(value) -> datetime | None:
-    """ISO 8601 (with offset, `Z`, or none = MYT) or epoch milliseconds (DESIGN.md A2). Returns UTC, or None if absent."""
+    """ISO 8601 (with offset, `Z`, or none = MYT) or epoch milliseconds (DESIGN.md A2).
+
+    Returns UTC, or None if absent."""
     if value is None:
         return None
     if isinstance(value, bool):  # bool is a subclass of int
         raise InvalidEvent("bad_timestamp", repr(value))
     if isinstance(value, int):
         try:
-            return datetime.fromtimestamp(value / 1000, timezone.utc)
+            return datetime.fromtimestamp(value / 1000, UTC)
         except (OverflowError, OSError, ValueError):
             raise InvalidEvent("bad_timestamp", repr(value)) from None
     if isinstance(value, str):
@@ -107,7 +123,7 @@ def parse_timestamp(value) -> datetime | None:
             raise InvalidEvent("bad_timestamp", repr(value)) from None
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=MYT)
-        return ts.astimezone(timezone.utc)
+        return ts.astimezone(UTC)
     raise InvalidEvent("bad_timestamp", repr(value))
 
 

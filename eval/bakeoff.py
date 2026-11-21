@@ -71,7 +71,10 @@ def score(vecs: np.ndarray, labs: list[dict]) -> dict[str, float]:
     ndcg, rprec, xlang, leak = [], [], [], []
     for q, lq in enumerate(labs):
         ranked = rank(sims, q)
-        gains = [2 if labs[j]["concept"] == lq["concept"] else 1 if labs[j]["industry"] == lq["industry"] else 0 for j in ranked]
+        gains = [
+            2 if labs[j]["concept"] == lq["concept"] else 1 if labs[j]["industry"] == lq["industry"] else 0
+            for j in ranked
+        ]
         ideal = sorted(gains, reverse=True)
         dcg = sum(g / math.log2(i + 2) for i, g in enumerate(gains[:10]))
         idcg = sum(g / math.log2(i + 2) for i, g in enumerate(ideal[:10]))
@@ -79,13 +82,25 @@ def score(vecs: np.ndarray, labs: list[dict]) -> dict[str, float]:
         r = gains.count(2)
         if r:  # R-precision: of the top R, how many are the R same-activity variants
             rprec.append(gains[:r].count(2) / r)
-        other_lang = [i for i, j in enumerate(ranked) if labs[j]["concept"] == lq["concept"] and labs[j]["lang"] != lq["lang"]]
+        other_lang = [
+            i for i, j in enumerate(ranked) if labs[j]["concept"] == lq["concept"] and labs[j]["lang"] != lq["lang"]
+        ]
         if other_lang:
             xlang.append(other_lang[0] < 5)
         if lq["city"]:
-            leak.append(sum(labs[j]["city"] == lq["city"] and labs[j]["concept"] != lq["concept"] for j in ranked[:5]) / 5)
-    mean = lambda xs: sum(xs) / len(xs)
-    return {"R-precision": mean(rprec), "xlang_hit@5": mean(xlang), "city_leak@5": mean(leak), "ndcg@10": mean(ndcg)}
+            leak.append(
+                sum(labs[j]["city"] == lq["city"] and labs[j]["concept"] != lq["concept"] for j in ranked[:5]) / 5
+            )
+    return {
+        "R-precision": _mean(rprec),
+        "xlang_hit@5": _mean(xlang),
+        "city_leak@5": _mean(leak),
+        "ndcg@10": _mean(ndcg),
+    }
+
+
+def _mean(xs: list) -> float:
+    return sum(xs) / len(xs)
 
 
 def mock_panel(embed, state: dict) -> list[tuple[float, str, str]]:
@@ -103,21 +118,28 @@ def mock_panel(embed, state: dict) -> list[tuple[float, str, str]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--models", nargs="+", default=MODELS)
-    ap.add_argument("--check", action="store_true", help=f"only score {CHOSEN_MODEL}; exit 1 if R-precision < {CHECK_MIN_RPREC}")
+    ap.add_argument(
+        "--check", action="store_true", help=f"only score {CHOSEN_MODEL}; exit 1 if R-precision < {CHECK_MIN_RPREC}"
+    )
     args = ap.parse_args()
 
     state, _ = fold(FEED.read_text(encoding="utf-8").splitlines())
     texts = sorted({c.description for c in state.values() if c.status == "active" and c.description})
-    labs = [label(t) for t in texts]
-    if None in labs:
-        print("unlabelled descriptions:", [t for t, l in zip(texts, labs) if l is None], file=sys.stderr)
+    maybe_labs = [label(t) for t in texts]
+    unlabelled = [t for t, lab in zip(texts, maybe_labs, strict=True) if lab is None]
+    if unlabelled:
+        print("unlabelled descriptions:", unlabelled, file=sys.stderr)
         return 1
-    print(f"{len(texts)} distinct descriptions, {len({l['concept'] for l in labs})} business activities\n")
+    labs = [lab for lab in maybe_labs if lab is not None]
+    print(f"{len(texts)} distinct descriptions, {len({lab['concept'] for lab in labs})} business activities\n")
 
     if args.check:
         result = score(normalise(embedder(CHOSEN_MODEL)(texts)), labs)
         ok = result["R-precision"] >= CHECK_MIN_RPREC
-        print(f"{CHOSEN_MODEL}: R-precision {result['R-precision']:.3f} (min {CHECK_MIN_RPREC}) -> {'PASS' if ok else 'FAIL'}")
+        print(
+            f"{CHOSEN_MODEL}: R-precision {result['R-precision']:.3f} (min {CHECK_MIN_RPREC}) "
+            f"-> {'PASS' if ok else 'FAIL'}"
+        )
         return 0 if ok else 1
 
     keys = ["R-precision", "xlang_hit@5", "city_leak@5", "ndcg@10", "embed_s"]

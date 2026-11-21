@@ -1,6 +1,6 @@
 """Latency of /companies/{id}/similar against a running server (`just serve`), as the portal would see it.
 
-    uv run python -m eval.latency [--url http://localhost:8000] [--requests 2000] [--concurrency 1 10]
+uv run python -m eval.latency [--url http://localhost:8000] [--requests 2000] [--concurrency 1 10]
 """
 
 import argparse
@@ -51,7 +51,10 @@ def main() -> None:
         t0 = time.perf_counter()
         ms = asyncio.run(measure(args.url, ids, args.requests, c))
         rps = len(ms) / (time.perf_counter() - t0)
-        print(f"concurrency {c:>3}: p50 {pct(ms, 50):6.2f} ms   p95 {pct(ms, 95):6.2f} ms   p99 {pct(ms, 99):6.2f} ms   {rps:7.0f} req/s")
+        print(
+            f"concurrency {c:>3}: p50 {pct(ms, 50):6.2f} ms   p95 {pct(ms, 95):6.2f} ms   "
+            f"p99 {pct(ms, 99):6.2f} ms   {rps:7.0f} req/s"
+        )
 
 
 if __name__ == "__main__":

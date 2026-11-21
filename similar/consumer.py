@@ -10,6 +10,7 @@ the messages.
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import time
 from collections import Counter
@@ -45,9 +46,10 @@ class Consumer:
         try:
             event = parse(message.body)
         except InvalidEvent as e:
-            outcome = await self._write(message, lambda s: s.reject(message.body, e.reason, str(e), message.message_id))
+            reason, detail = e.reason, str(e)  # bind now: Python unbinds `e` when the except block ends
+            outcome = await self._write(message, lambda s: s.reject(message.body, reason, detail, message.message_id))
             if outcome is not NOT_WRITTEN:
-                self.stats[f"rejected:{e.reason}"] += 1
+                self.stats[f"rejected:{reason}"] += 1
             return
         changed = await self._write(message, lambda s: s.apply(event))
         if changed is not NOT_WRITTEN:
@@ -91,16 +93,23 @@ class Consumer:
 
 
 async def settle(ack_or_nack) -> None:
-    """Ack/nack, tolerating a lost RabbitMQ channel: the broker redelivers unacked messages, and writes are idempotent."""
+    """Ack or nack, tolerating a lost RabbitMQ channel.
+
+    The broker redelivers unacked messages, and writes are idempotent, so losing a settle is safe."""
     try:
         await ack_or_nack
     except aio_pika.exceptions.AMQPError as e:
         log.warning("could not settle message (%s); it will be redelivered", e.__class__.__name__)
 
 
-async def run(queue_name: str = config.QUEUE, drain_after: float | None = None, prefetch: int = 32,
-              database_url: str = config.DATABASE_URL, rabbitmq_url: str = config.RABBITMQ_URL,
-              embedder: Embedder | None = None) -> Counter:
+async def run(
+    queue_name: str = config.QUEUE,
+    drain_after: float | None = None,
+    prefetch: int = 32,
+    database_url: str = config.DATABASE_URL,
+    rabbitmq_url: str = config.RABBITMQ_URL,
+    embedder: Embedder | None = None,
+) -> Counter:
     consumer = Consumer(database_url, embedder or Embedder())
     connection = await aio_pika.connect_robust(rabbitmq_url)
     started = time.perf_counter()
@@ -112,7 +121,7 @@ async def run(queue_name: str = config.QUEUE, drain_after: float | None = None, 
         queue = await channel.declare_queue(queue_name, durable=True)
         log.info("consuming %s", queue_name)
         try:
-            async with queue.iterator(timeout=drain_after) as messages:
+            async with queue.iterator(timeout=drain_after) as messages:  # pyrefly: ignore[bad-context-manager]
                 async for message in messages:
                     await consumer.handle(message)
         except TimeoutError:
@@ -130,10 +139,8 @@ def main() -> None:
     parser.add_argument("--prefetch", type=int, default=32)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run(args.queue, args.drain, args.prefetch))
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

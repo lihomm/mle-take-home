@@ -7,22 +7,22 @@ from pathlib import Path
 import numpy as np
 from pgvector.psycopg import register_vector_async
 from psycopg import AsyncConnection
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 from similar.embedding import Embedder, embedding_text, text_hash
 from similar.events import Event, StruckOff, Upsert
 
-SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+SCHEMA = (Path(__file__).parent / "schema.sql").read_bytes()
 
 
-async def connect(url: str) -> AsyncConnection:
+async def connect(url: str) -> AsyncConnection[DictRow]:
     """Open an autocommit connection with the schema applied and the vector type registered."""
-    conn = await AsyncConnection.connect(url, autocommit=True, row_factory=dict_row)
+    conn = await AsyncConnection[DictRow].connect(url, autocommit=True, row_factory=dict_row)
     await prepare(conn)
     return conn
 
 
-async def prepare(conn: AsyncConnection) -> None:
+async def prepare(conn: AsyncConnection[DictRow]) -> None:
     await conn.execute(SCHEMA)
     await register_vector_async(conn)
 
@@ -68,7 +68,7 @@ FROM companies WHERE registration_number = %s
 
 
 class Store:
-    def __init__(self, conn: AsyncConnection, embedder: Embedder, precheck: bool = True):
+    def __init__(self, conn: AsyncConnection[DictRow], embedder: Embedder, precheck: bool = True):
         """`precheck=False` skips the stale-event shortcut, leaving the SQL guard as the only protection.
         Tests use it to prove the guard alone is correct, which is what matters with concurrent consumers."""
         self.conn = conn
@@ -78,8 +78,9 @@ class Store:
     async def apply(self, event: Event) -> bool:
         """Apply one event. Returns True if it changed the company, False if it was older than what we have."""
         if isinstance(event, StruckOff):
-            cur = await self.conn.execute(STRUCK_OFF_SQL, {"registration_number": event.registration_number,
-                                                           "updated_at": event.updated_at})
+            cur = await self.conn.execute(
+                STRUCK_OFF_SQL, {"registration_number": event.registration_number, "updated_at": event.updated_at}
+            )
             return await cur.fetchone() is not None
         return await self._apply_upsert(event)
 
@@ -93,30 +94,43 @@ class Store:
         h = text_hash(text)
         async with self.conn.transaction():
             vector = await self._embedding_for(text, h)
-            cur = await self.conn.execute(UPSERT_SQL, {
-                "registration_number": event.registration_number, "company_name": event.company_name,
-                "nature_of_business": event.nature_of_business, "industry": event.industry, "state": event.state,
-                "updated_at": event.updated_at, "text_hash": h, "embedding_source": source, "embedding": vector,
-            })
+            cur = await self.conn.execute(
+                UPSERT_SQL,
+                {
+                    "registration_number": event.registration_number,
+                    "company_name": event.company_name,
+                    "nature_of_business": event.nature_of_business,
+                    "industry": event.industry,
+                    "state": event.state,
+                    "updated_at": event.updated_at,
+                    "text_hash": h,
+                    "embedding_source": source,
+                    "embedding": vector,
+                },
+            )
             return await cur.fetchone() is not None
 
     async def _embedding_for(self, text: str, h: str) -> np.ndarray:
         """Read-through cache keyed by (model, text hash)."""
         model = self.embedder.model_name
-        cur = await self.conn.execute("SELECT embedding FROM embeddings WHERE model = %s AND text_hash = %s", (model, h))
+        cur = await self.conn.execute(
+            "SELECT embedding FROM embeddings WHERE model = %s AND text_hash = %s", (model, h)
+        )
         row = await cur.fetchone()
         if row:
             return row["embedding"]
         [vector] = await asyncio.to_thread(self.embedder.embed, [text])  # CPU-bound; keep the event loop free
         await self.conn.execute(
             "INSERT INTO embeddings (model, text_hash, embedding) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-            (model, h, vector))
+            (model, h, vector),
+        )
         return vector
 
     async def reject(self, body: bytes, reason: str, detail: str = "", message_id: str | None = None) -> None:
         await self.conn.execute(
             "INSERT INTO rejected_events (message_id, reason, detail, body) VALUES (%s, %s, %s, %s)",
-            (message_id, reason, detail[:500], body))
+            (message_id, reason, detail[:500], body),
+        )
 
 
 # --- read path -------------------------------------------------------------------------------------------------------
@@ -141,12 +155,13 @@ class SimilarCompany(CompanyCard):
     similarity: float
 
 
-async def fetch_company(conn: AsyncConnection, registration_number: str) -> Company | None:
+async def fetch_company(conn: AsyncConnection[DictRow], registration_number: str) -> Company | None:
     cur = await conn.execute(
         """SELECT registration_number, company_name, industry, state, nature_of_business,
                   CASE WHEN is_listed THEN 'active' ELSE 'struck_off' END AS status
            FROM companies WHERE registration_number = %s AND company_name IS NOT NULL""",
-        (registration_number,))
+        (registration_number,),
+    )
     row = await cur.fetchone()
     return Company(**row) if row else None
 
@@ -165,6 +180,6 @@ LIMIT %(limit)s
 """
 
 
-async def fetch_similar(conn: AsyncConnection, registration_number: str, limit: int) -> list[SimilarCompany]:
+async def fetch_similar(conn: AsyncConnection[DictRow], registration_number: str, limit: int) -> list[SimilarCompany]:
     cur = await conn.execute(SIMILAR_SQL, {"registration_number": registration_number, "limit": limit})
     return [SimilarCompany(**row) for row in await cur.fetchall()]

@@ -10,12 +10,12 @@ in whatever order messages arrive. If both end in the same state, the ordering l
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from similar.events import InvalidEvent, StruckOff, Upsert, parse
 
-NEG_INF = datetime.min.replace(tzinfo=timezone.utc)  # stands in for a missing source time
+NEG_INF = datetime.min.replace(tzinfo=UTC)  # stands in for a missing source time
 
 
 @dataclass
@@ -56,7 +56,8 @@ def fold(lines: list[str]) -> tuple[dict[str, Company], list[tuple[int, str]]]:
                 if current is not None and not ts > current.updated_at:
                     continue  # same or older than what we have; undated events only ever create
                 state[ev.registration_number] = Company(
-                    ev.company_name, ev.nature_of_business, ev.industry, ev.state, ts, "active")
+                    ev.company_name, ev.nature_of_business, ev.industry, ev.state, ts, "active"
+                )
     return state, rejected
 
 

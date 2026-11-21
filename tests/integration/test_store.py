@@ -1,7 +1,8 @@
 """The write path ends in the same state as the reference model (eval/oracle.py) whatever order events arrive in."""
 
+import contextlib
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,28 +13,36 @@ from similar.embedding import embedding_text
 from similar.events import InvalidEvent, StruckOff, Upsert, parse
 
 FEED_LINES = (Path(__file__).resolve().parents[2] / "data" / "feed.jsonl").read_text(encoding="utf-8").splitlines()
-T0 = datetime(2026, 8, 14, 1, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 8, 14, 1, 0, tzinfo=UTC)
 
 
 def valid_events(lines):
     for line in lines:
-        try:
+        with contextlib.suppress(InvalidEvent):
             yield parse(line)
-        except InvalidEvent:
-            pass
 
 
 def expected_state():
     companies, _ = fold(FEED_LINES)
-    return {reg: (c.company_name, c.nature_of_business, c.industry, c.state, c.status == "active")
-            for reg, c in companies.items()}
+    return {
+        reg: (c.company_name, c.nature_of_business, c.industry, c.state, c.status == "active")
+        for reg, c in companies.items()
+    }
 
 
 async def actual_state(conn):
     cur = await conn.execute("""SELECT registration_number, company_name, nature_of_business, industry, state, is_listed
                                 FROM companies WHERE company_name IS NOT NULL""")
-    return {r["registration_number"]: (r["company_name"], r["nature_of_business"], r["industry"], r["state"], r["is_listed"])
-            for r in await cur.fetchall()}
+    return {
+        r["registration_number"]: (
+            r["company_name"],
+            r["nature_of_business"],
+            r["industry"],
+            r["state"],
+            r["is_listed"],
+        )
+        for r in await cur.fetchall()
+    }
 
 
 async def replay(store, events):
@@ -42,7 +51,9 @@ async def replay(store, events):
 
 
 def upsert(reg="SYN-000001", minutes=0, name="Acme Sdn. Bhd.", description="Boutique hotel in Penang", dated=True):
-    return Upsert(reg, T0 + timedelta(minutes=minutes) if dated else None, name, description, "Hospitality", "Pulau Pinang")
+    return Upsert(
+        reg, T0 + timedelta(minutes=minutes) if dated else None, name, description, "Hospitality", "Pulau Pinang"
+    )
 
 
 # --- the whole feed --------------------------------------------------------------------------------------------------
@@ -72,12 +83,19 @@ async def test_feed_invariants(store, conn):
                                        count(*) FILTER (WHERE company_name IN ('Unknown', 'X')) AS junk_names,
                                        count(*) FILTER (WHERE embedding_source = 'fallback') AS fallback
                                 FROM companies""")
-    assert await cur.fetchone() == {"companies": 2000, "listed": 1992, "listed_without_vector": 0, "junk_names": 0,
-                                    "fallback": 39}
+    assert await cur.fetchone() == {
+        "companies": 2000,
+        "listed": 1992,
+        "listed_without_vector": 0,
+        "junk_names": 0,
+        "fallback": 39,
+    }
     # One embedding per distinct text, not per company.
     companies, _ = fold(FEED_LINES)
-    texts = {embedding_text(Upsert(reg, None, c.company_name, c.nature_of_business, c.industry, c.state))[0]
-             for reg, c in companies.items()}
+    texts = {
+        embedding_text(Upsert(reg, None, c.company_name, c.nature_of_business, c.industry, c.state))[0]
+        for reg, c in companies.items()
+    }
     cur = await conn.execute("SELECT count(DISTINCT text_hash) AS n FROM companies")
     assert (await cur.fetchone())["n"] == len(texts) < 2000
 

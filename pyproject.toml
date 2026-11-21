@@ -19,11 +19,25 @@ package = false
 [dependency-groups]
 dev = [
     "httpx>=0.28.1",
+    "pyrefly==0.40.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "ruff==0.14.0",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = ["integration: needs Postgres and RabbitMQ from `just up`"]
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]  # upstream notice, not ours
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["producer"]  # the registry team's code, kept as provided
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+per-file-ignores = { "tests/**" = ["E501"], "eval/concepts.py" = ["E501"] }  # verbatim feed lines and labels
+
+[tool.pyrefly]
+project-includes = ["similar", "eval"]  # tests rely on knowing which event type a line parses to

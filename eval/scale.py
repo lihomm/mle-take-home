@@ -40,7 +40,11 @@ def build(conn, base: np.ndarray, size: int, rng) -> None:
 # Index-friendly shape: the query vector comes from a scalar subquery (evaluated once, so the planner treats it as a
 # constant) and ORDER BY is the distance alone. The service's query (a self-join, plus a registration-number tie-break)
 # can never use HNSW: both the join and the second sort key force a full scan. See DESIGN.md §8.
-KNN_SQL = "SELECT id FROM items WHERE id <> %(q)s ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = %(q)s) LIMIT %(k)s"
+KNN_SQL = """
+SELECT id FROM items WHERE id <> %(q)s
+ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = %(q)s)
+LIMIT %(k)s
+"""
 
 
 def top_k(conn, qid: int) -> tuple[list[int], float]:
@@ -51,7 +55,7 @@ def top_k(conn, qid: int) -> tuple[list[int], float]:
 
 def uses_index(conn) -> bool:
     plan = "\n".join(r[0] for r in conn.execute("EXPLAIN " + KNN_SQL, {"q": 0, "k": K}))
-    return "Index Scan using items_embedding" in plan
+    return "Index Scan using items_embedding" in plan  # noqa: SIM103
 
 
 def run_queries(conn, qids):
@@ -98,7 +102,7 @@ def main() -> None:
             print(f"             HNSW build {time.perf_counter() - t0:6.1f} s (m=16, ef_construction=64)")
             assert uses_index(conn), "planner is not using the HNSW index; the numbers below would be meaningless"
             for ef in (40, 100):
-                conn.execute(f"SET hnsw.ef_search = {ef}")
+                conn.execute(sql.SQL("SET hnsw.ef_search = {}").format(sql.Literal(ef)))
                 conn.execute("SET hnsw.iterative_scan = relaxed_order")
                 approx, approx_ms = run_queries(conn, qids)
                 # Recall by distance, not id: near-duplicates tie, and any tied neighbour is an equally good answer.

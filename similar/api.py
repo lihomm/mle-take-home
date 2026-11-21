@@ -1,6 +1,6 @@
 """The API the portal calls for the "Similar companies" panel (DESIGN.md §3.5).
 
-    uv run uvicorn similar.api:app --port 8000        # docs at http://localhost:8000/docs
+uv run uvicorn similar.api:app --port 8000        # docs at http://localhost:8000/docs
 """
 
 import logging
@@ -12,7 +12,7 @@ from fastapi import FastAPI, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pgvector.psycopg import register_vector_async
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
@@ -67,9 +67,8 @@ def error(status: int, code: str, message: str) -> JSONResponse:
 
 
 def create_app(database_url: str = config.DATABASE_URL) -> FastAPI:
-    async def configure(conn: psycopg.AsyncConnection) -> None:
+    async def configure(conn: psycopg.AsyncConnection[DictRow]) -> None:
         await register_vector_async(conn)
-        conn.row_factory = dict_row
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -79,8 +78,19 @@ def create_app(database_url: str = config.DATABASE_URL) -> FastAPI:
         except psycopg.OperationalError as e:
             log.warning("Postgres unavailable at startup (%s); serving 503 until it is back", e.__class__.__name__)
         pool = AsyncConnectionPool(
-            database_url, min_size=1, max_size=10, open=False, configure=configure, timeout=POOL_TIMEOUT_S,
-            kwargs={"autocommit": True, "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}"})
+            database_url,
+            min_size=1,
+            max_size=10,
+            open=False,
+            configure=configure,
+            timeout=POOL_TIMEOUT_S,
+            connection_class=psycopg.AsyncConnection[DictRow],
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                "options": f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+            },
+        )
         await pool.open(wait=False)
         app.state.pool = pool
         yield
@@ -121,8 +131,10 @@ def create_app(database_url: str = config.DATABASE_URL) -> FastAPI:
             similar = await db.fetch_similar(conn, reg, limit)
         return SimilarCompaniesResponse(
             company=Company.model_validate(company),
-            similar=[SimilarCompany.model_validate(s).model_copy(update={"similarity": round(s.similarity, 4)})
-                     for s in similar],
+            similar=[
+                SimilarCompany.model_validate(s).model_copy(update={"similarity": round(s.similarity, 4)})
+                for s in similar
+            ],
         )
 
     @app.get("/health", responses={503: {"model": ErrorResponse}})

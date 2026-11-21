@@ -1,4 +1,6 @@
-"""Connection settings from the environment, defaulting to the docker-compose services (same port variables as the README)."""
+"""Connection settings from the environment.
+
+Defaults point at the docker-compose services and honour the same port variables as the brief."""
 
 import os
 

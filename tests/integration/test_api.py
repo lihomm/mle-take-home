@@ -1,6 +1,7 @@
 """API contract tests (DESIGN.md §3.5) against a database loaded from the whole feed."""
 
 import asyncio
+import contextlib
 from pathlib import Path
 
 import psycopg
@@ -25,10 +26,8 @@ async def _load_feed() -> None:
     conn = await db.connect(API_DATABASE_URL)
     store = db.Store(conn, Embedder())
     for line in FEED_LINES:
-        try:
+        with contextlib.suppress(InvalidEvent):
             await store.apply(parse(line))
-        except InvalidEvent:
-            pass
     await conn.close()
 
 
@@ -49,9 +48,14 @@ def test_panel_for_the_readme_company(client):
     r = client.get("/companies/SYN-001550/similar")
     assert r.status_code == 200
     body = r.json()
-    assert body["company"] == {"registrationNumber": "SYN-001550", "companyName": "Sinar Teguh Bakery Sdn. Bhd.",
-                               "industry": "Food & Beverage", "state": "Selangor", "status": "active",
-                               "natureOfBusiness": "Operating cafes and coffee shops in the Klang Valley"}
+    assert body["company"] == {
+        "registrationNumber": "SYN-001550",
+        "companyName": "Sinar Teguh Bakery Sdn. Bhd.",
+        "industry": "Food & Beverage",
+        "state": "Selangor",
+        "status": "active",
+        "natureOfBusiness": "Operating cafes and coffee shops in the Klang Valley",
+    }
     similar = body["similar"]
     assert len(similar) == 4
     assert set(similar[0]) == {"registrationNumber", "companyName", "industry", "state", "similarity"}

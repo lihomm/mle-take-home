@@ -25,9 +25,13 @@ async def publish(lines: list[str]) -> None:
         await queue.purge()
         for line in lines:
             await channel.default_exchange.publish(
-                aio_pika.Message(line.encode(), message_id=hashlib.sha256(line.encode()).hexdigest(),
-                                 delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
-                routing_key=QUEUE)
+                aio_pika.Message(
+                    line.encode(),
+                    message_id=hashlib.sha256(line.encode()).hexdigest(),
+                    delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                ),
+                routing_key=QUEUE,
+            )
 
 
 def is_valid(line: str) -> bool:
@@ -49,8 +53,10 @@ async def test_shuffled_feed_with_redeliveries_ends_in_reference_state(conn, emb
     expected, _ = fold(FEED_LINES)
     cur = await conn.execute("""SELECT registration_number, company_name, nature_of_business, is_listed
                                 FROM companies WHERE company_name IS NOT NULL""")
-    actual = {r["registration_number"]: (r["company_name"], r["nature_of_business"], r["is_listed"])
-              for r in await cur.fetchall()}
+    actual = {
+        r["registration_number"]: (r["company_name"], r["nature_of_business"], r["is_listed"])
+        for r in await cur.fetchall()
+    }
     assert actual == {reg: (c.company_name, c.nature_of_business, c.status == "active") for reg, c in expected.items()}
 
     # Every message was settled exactly once, and every bad one (including redelivered copies) is on record.

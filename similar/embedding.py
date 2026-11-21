@@ -3,15 +3,21 @@
 import hashlib
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from similar.events import Upsert
 
+if TYPE_CHECKING:
+    from fastembed import TextEmbedding
+
 MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"  # chosen by eval/bakeoff.py
 DIMENSIONS = 384
 # fastembed's default cache is in the system temp dir, which gets cleared; keep the model next to the project.
-CACHE_DIR = Path(os.environ.get("FASTEMBED_CACHE_PATH", Path(__file__).resolve().parent.parent / ".cache" / "fastembed"))
+CACHE_DIR = Path(
+    os.environ.get("FASTEMBED_CACHE_PATH", Path(__file__).resolve().parent.parent / ".cache" / "fastembed")
+)
 
 
 def embedding_text(event: Upsert) -> tuple[str, str]:
@@ -32,7 +38,7 @@ class Embedder:
 
     def __init__(self, model_name: str = MODEL_NAME):
         self.model_name = model_name
-        self._model = None
+        self._model: TextEmbedding | None = None
 
     def embed(self, texts: list[str]) -> list[np.ndarray]:
         """Unit-length float32 vectors, one per text, in order."""

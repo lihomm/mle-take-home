@@ -37,3 +37,9 @@ test-unit:
 # Serve the similar-companies API on http://localhost:8000 (docs at /docs).
 serve *args:
     uv run uvicorn similar.api:app --port 8000 {{args}}
+
+# Lint, check formatting and type-check.
+lint:
+    uv run ruff check .
+    uv run ruff format --check .
+    uv run pyrefly check
