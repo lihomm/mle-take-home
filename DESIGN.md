@@ -190,6 +190,11 @@ their own database and queue (`companies_test`, `company-events-test`), so they 
   identical to the reference model, 30 rejected, nothing lost.
 - **Quality regression:** `just eval --check` exits 1 if the chosen model's R-precision drops below 0.90 (it measures
   0.936).
+- **Static checks:** `just lint` runs ruff (lint and formatting) and pyrefly (types). Ruff found a latent bug: the
+  consumer's reject callback closed over the `except` variable `e`, which Python unbinds when the block ends. It only
+  worked because the callback ran inside the block.
+- **Fresh clone:** `git clone` → `just setup` → `just test-unit` passes with nothing from my machine (the model is
+  downloaded on first use).
 
 ## 6. Recommendation quality (deep dive)
 
@@ -294,13 +299,33 @@ that company or one of its neighbours changes.
 - **Fallback quality:** the 39 companies with no description use industry + name. Their match quality isn't
   measured, and the 4 with neither field get name-only matches.
 - **Location:** rerank by `state` or distance as a separate signal, rather than letting the city in the text decide.
-- **Operations:**
-  - Metrics: consumer lag, rejected events by reason, cache hit rate, `/similar` p95, the share of fallback
-    embeddings.
-  - Structured logs.
-  - A tool to replay quarantined events after a fix.
-  - A real migration tool for schema changes.
+- **Operations:** a tool to replay quarantined events after a fix; a real migration tool for schema changes.
 - **Deployment:** container images for the consumer and the API. Today they run with `uv`.
+- **Monitoring:** designed below, not built. Today there are logs (the consumer logs a per-run summary by outcome
+  and reason) and `GET /health`.
+
+### Monitoring in production (design)
+
+What would page someone, and what would only go on a dashboard. Each signal comes from code that exists today.
+
+| Signal | Source | Alert when |
+|---|---|---|
+| Panel availability: share of `/similar` responses that aren't 5xx | API middleware counter by status | < 99.5% over 10 min |
+| Panel latency p95 | API histogram | > 50 ms over 10 min (measured today: 3.8 ms) |
+| Consumer lag: messages ready in `company-events`, and age of the oldest | RabbitMQ management API | > 5 min behind the source |
+| Consumer stuck: database retries in a row (`database unavailable` log) | consumer counter | retrying > 2 min |
+| Rejected events by reason (`rejected_events.reason`) | SQL / consumer counter | a reason's rate jumps vs its 7-day baseline: the upstream feed changed shape |
+| `processing_error` quarantines | consumer counter | any; it means a bug, not bad data |
+| Listed companies without an embedding | `SELECT count(*) … WHERE is_listed AND embedding IS NULL` | > 0 (invariant from §5) |
+
+Dashboard-only, for slow-moving quality signals:
+- The share of fallback embeddings, which rises if the registry stops sending descriptions.
+- The embedding cache hit rate, which shows whether description text is changing.
+- The distribution of top-1 similarity: a drop means panels are getting weaker matches.
+- `just eval --check` in CI, so a model or text-cleaning change that hurts quality fails the build before it ships.
+
+Tracing a single message from queue to row would reuse the AMQP `message_id`, which is already stored on rejected
+events.
 
 ## 10. Use of AI tools
 
@@ -319,6 +344,7 @@ that company or one of its neighbours changes.
   - A failing unit test caught a bug in the consumer's counts of rejected messages (`None` was ambiguous), fixed with
     a sentinel value.
   - The scale benchmark exposed the query shape that can't use HNSW (§8).
+  - Ruff exposed the `except`-variable closure in the consumer (§5).
 
 **ChatGPT**, used for early architecture brainstorming:
 - Adopted: the newer-only conditional upsert, ack after commit, the split between permanent and temporary failures,

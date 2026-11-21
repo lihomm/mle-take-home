@@ -62,6 +62,7 @@ just test-unit            # parser, embedding and consumer failure handling; no 
 just test                 # everything; integration tests need `just up` but use their own database and queue
 just eval                 # compare embedding models against the feed's ground truth (DESIGN.md §6)
 just eval --check         # regression gate: fails if the chosen model's R-precision drops below 0.90
+just lint                 # ruff (lint + format) and pyrefly (types)
 ```
 
 Benchmarks (need `just up`, a loaded database, and for latency a running `just serve`):
