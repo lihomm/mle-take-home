@@ -1,25 +1,29 @@
 # Design: Similar Companies service
 
-> **Status: skeleton.** Decisions and evidence below come from profiling the feed and an offline embedding bake-off,
-> done before writing the service. Items marked **TODO** are filled in once the code exists. Numbers without a TODO
-> are measured.
+How to run it is in [`README.md`](README.md). This document covers what I found in the data, the decisions and
+assumptions I made, how I tested and evaluated them, what changes at 10x, and what's left. Every number here was
+measured with a script in this repo.
 
 ## TL;DR
 
 - A consumer turns `company-events` into one row per company in Postgres. Each event is applied only if its source
   time is **newer** than what is stored, so duplicates, redeliveries and out-of-order events all end in the same state
-  no matter the arrival order.
+  whatever the arrival order. Tested by replaying the feed shuffled with 20% redeliveries, through real RabbitMQ, and
+  comparing with an independent reference model. Also tested by stopping Postgres mid-run: nothing was lost.
 - Malformed messages are written to a `rejected_events` table and acked, so one bad message can't block the queue.
 - Descriptions are embedded with **`paraphrase-multilingual-MiniLM-L12-v2`** (384-d, CPU, via fastembed), not the
   suggested `bge-small-en-v1.5`. About half the feed is in Malay. On a ground-truth benchmark built from the feed, the
   multilingual model ranks the right businesses first **0.94** of the time against **0.42** for `bge-small-en`. The
-  example panel in the brief reproduces exactly with `bge-small-en`, including its wrong Logistics card.
-- `GET /companies/{registrationNumber}/similar` runs an exact cosine search in pgvector, excluding the company itself
-  and struck-off companies, with ties broken by registration number.
+  example panel in the brief reproduces exactly with `bge-small-en`, including its wrong Logistics card. Ours replaces
+  that card with a café.
+- `GET /companies/{registrationNumber}/similar` runs an exact cosine search in pgvector: **p50 2.7 ms / p95 3.8 ms**
+  end to end. Exact search is still about 5 ms at 10x, so no index is needed yet. At 100x, HNSW is needed, and so is a
+  different query shape: the current one can't use the index (§8).
 
 ## 1. What the feed actually contains
 
-Profiled from `data/feed.jsonl` (2,518 messages, 2,000 companies, SYN-000001 to SYN-002000 with no gaps).
+Profiled from `data/feed.jsonl` (2,518 messages, 2,000 companies, SYN-000001 to SYN-002000 with no gaps). The whole
+profile is pinned by `tests/unit/test_events.py::test_whole_feed_parses_into_the_expected_mix`.
 
 | Finding | Count | Handling (§3) |
 |---|---|---|
@@ -28,17 +32,17 @@ Profiled from `data/feed.jsonl` (2,518 messages, 2,000 companies, SYN-000001 to 
 | `updatedAt` formats: `+08:00` / `Z` / no offset / epoch ms (int) / missing | 2,428 / 28 / 14 / 30 / 7 | Parse all to UTC; no offset = MYT (+08:00) |
 | Events with no `updatedAt` (all `{"companyName": "Unknown"}`) | 7 | Create-only, never overwrite |
 | Registration number lowercase or padded (`" syn-000949 "`) | 49 | Strip + uppercase, validate `^SYN-\d{6}$` |
-| Registration number missing, or an integer with junk data (`119`, `"X"`, `"Trading"`) | 7 + 3 | Reject; never coerce (see SYN-001756 in §6) |
+| Registration number missing, or an integer with junk data (`119`, `"X"`, `"Trading"`) | 7 + 3 | Reject; never coerce (A6) |
 | `null` message / truncated JSON | 6 / 5 | Reject |
 | Upsert with `data` missing or a string | 5 + 4 | Reject |
 | `company-struck-off` events | 8 | Hidden from recommendations |
 | Companies with no usable `natureOfBusiness` (null/empty) in any event | 39 | Fallback embedding text (§3.4) |
 | Descriptions that are one phrase repeated (up to 3,359 chars) | 7 | Collapse the repetition before embedding |
 | `state` written 47 different ways (casing); `state` / `industry` null in final state | 49 / 102 | Canonicalise casing; return null as null |
-| Extra fields `source` / `ingestedBy` | 38 / 37 | Ignored (kept in raw payload) |
+| Extra fields `source` / `ingestedBy` | 38 / 37 | Ignored |
 
-Result of replaying the feed through the reference fold (`eval/oracle.py`): **2,000 companies (1,992 active, 8 struck
-off), 30 rejected messages, no company named "Unknown" or "X".**
+Final state: **2,000 companies (1,992 active, 8 struck off), 30 rejected messages, no company named "Unknown" or
+"X", and 213 distinct embedded texts.**
 
 ## 2. Architecture
 
@@ -52,7 +56,8 @@ flowchart LR
     Portal --> API
 ```
 
-TODO: module layout (`consumer/`, `service/`, `eval/`, `tests/`).
+Stack: Python 3.14, aio-pika, psycopg 3 with hand-written SQL (the correctness logic is in two SQL statements, and
+an ORM would hide them), pgvector, fastembed (ONNX on CPU), FastAPI. The module layout is in the README.
 
 ## 3. Decisions
 
@@ -61,102 +66,81 @@ TODO: module layout (`consumer/`, `service/`, `eval/`, `tests/`).
 - **Upserts are full snapshots.** The newest `updatedAt` wins for the whole profile. I first considered merging
   field by field, but that only gives an order-independent result if you also track a timestamp per field. Snapshots
   always do. On this feed both give the same result: no newer event ever nulls a value an older one set.
-- **One SQL statement enforces it:**
-  `INSERT … ON CONFLICT (registration_number) DO UPDATE SET … WHERE companies.profile_updated_at < EXCLUDED.profile_updated_at`.
-  The row lock taken by `ON CONFLICT` keeps this correct with concurrent consumers.
-- **Equal timestamps:** first one applied wins (strict `<`). The feed has no same-time events with different content.
-- **Missing `updatedAt`:** stored as `-infinity`. The event can create a row but never overwrite one, since
-  `-infinity < -infinity` is false.
-- **Struck-off has its own column** (`struck_off_at = GREATEST(existing, event)`). A company is listed when
-  `struck_off_at IS NULL OR profile_updated_at > struck_off_at`. Keeping the two columns separate means the result
-  doesn't depend on order: if a strike-off arrives before the company's first upsert, the older upsert still can't
-  revive it, and its name is still kept.
-- **`message_id` is not what makes processing safe.** It is `sha256(body)`, so it only matches byte-identical
-  repeats; the same event with a `Z` timestamp gets a different ID. Comparing timestamps is the real protection.
-  `message_id` is stored on rejected events for tracing.
+- **One SQL statement enforces it** (`similar/db.py`, `UPSERT_SQL`):
+  `INSERT … ON CONFLICT (registration_number) DO UPDATE SET … WHERE c.company_name IS NULL OR c.profile_updated_at < EXCLUDED.profile_updated_at`.
+  The row lock taken by `ON CONFLICT` keeps this correct with concurrent consumers. A Python pre-check skips
+  embedding for events that would lose anyway, but it is only an optimisation. The tests run every scenario with it
+  switched off, because a first round of mutation testing showed it was hiding the SQL guard from the tests (§5).
+- **Equal timestamps:** the first one applied wins (strict `<`). The feed has no same-time events with different
+  content.
+- **Missing `updatedAt`:** stored as `-infinity`. Such an event can create a row but never overwrite a profile.
+- **Struck-off has its own column.** `struck_off_at` keeps the latest strike-off time, and `is_listed` is a generated
+  column: `company_name IS NOT NULL AND (struck_off_at IS NULL OR profile_updated_at > struck_off_at)`. Keeping the
+  two separate means the result doesn't depend on order: if a strike-off arrives before the company's first upsert,
+  it creates a row with no profile, and the older upsert that arrives later still ends up struck off. A strike-off
+  wins a tie with a profile.
+- **`message_id` is not what makes processing safe.** It is `sha256(body)` (`producer/publish.py`), so it only
+  matches byte-identical repeats; the same event with a `Z` timestamp gets a different ID. Comparing timestamps is the
+  real protection. `message_id` is stored on rejected events for tracing.
 
-### 3.2 Delivery and failure handling
+### 3.2 Delivery and failure handling (`similar/consumer.py`)
 
 - Manual ack, **after** the database commit. A crash between commit and ack causes a redelivery, which is a no-op.
-- **Permanent failures** (parse or validation errors) are inserted into `rejected_events` (raw body, reason,
+- **Permanent failures** (parse or validation errors) are inserted into `rejected_events` (raw body, reason, detail,
   `message_id`), then acked.
-- **Temporary failures** (database down): not acked. The consumer backs off and reconnects, and RabbitMQ redelivers.
-  An unexpected exception on a message that has already been redelivered is quarantined, so it can't loop forever.
+- **Temporary failures** (Postgres down, connection lost): not acked. The consumer retries with exponential backoff
+  (0.5 s up to 30 s) and reconnects; the message stays with RabbitMQ.
+- **Unexpected errors** (a bug, or data I didn't foresee): requeued once. On redelivery they are quarantined as
+  `processing_error`, so a poison message can't loop forever.
+- **A lost RabbitMQ channel** while acking is logged and tolerated: the broker redelivers anything unacked, and
+  writes are idempotent.
 - The queue is declared exactly as the registry team does: `durable=True`, no arguments. A dead-letter exchange would
   need `x-dead-letter-*` arguments, which RabbitMQ refuses (`PRECONDITION_FAILED`) on a queue we don't own. That is
   why quarantine lives in Postgres.
-- Prefetch: TODO (bounded, e.g. 64).
+- Prefetch 32, messages processed one at a time. The whole feed takes about 7 s of processing (§8 covers ingest at
+  10x).
 
-### 3.3 Schema (draft)
+### 3.3 Schema (`similar/schema.sql`)
 
-```sql
-CREATE TABLE companies (
-  registration_number  text PRIMARY KEY,           -- normalised SYN-NNNNNN
-  company_name         text,                        -- null only for a strike-off seen before any upsert
-  nature_of_business   text,
-  industry             text,
-  state                text,                        -- canonical casing
-  profile_updated_at   timestamptz NOT NULL DEFAULT '-infinity',
-  struck_off_at        timestamptz,
-  text_hash            text,                        -- sha256 of the text that was embedded
-  embedding_source     text CHECK (embedding_source IN ('description', 'fallback')),
-  embedding            vector(384)
-);
+- `companies`: the profile columns, `profile_updated_at` (`-infinity` = undated), `struck_off_at`, the generated
+  `is_listed`, `text_hash`, `embedding_source` (`description` / `fallback`) and `embedding vector(384)`.
+- `embeddings`: a cache keyed by `(model, text_hash)`. 213 texts cover 2,000 companies.
+- `rejected_events`: id, `message_id`, reason, detail, raw body, `received_at`.
+- No vector index: exact search is fast enough up to 10x (§7–8).
 
-CREATE TABLE embeddings (                          -- cache: 169 distinct texts for 1,953 companies
-  model      text,
-  text_hash  text,
-  embedding  vector(384) NOT NULL,
-  PRIMARY KEY (model, text_hash)
-);
+The schema is applied on startup by both the consumer and the API (`CREATE … IF NOT EXISTS`). A migration tool would
+be needed once the schema has to change under live data.
 
-CREATE TABLE rejected_events (
-  id bigserial PRIMARY KEY, message_id text, body bytea NOT NULL,
-  reason text NOT NULL, received_at timestamptz NOT NULL DEFAULT now()
-);
-```
-
-TODO: indexes, plus an HNSW index if the benchmark in §8 justifies one.
-
-### 3.4 Embeddings
+### 3.4 Embeddings (`similar/embedding.py`)
 
 - **Model: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`** through fastembed (ONNX, CPU). It is
-  384-d, the same size as the suggested model. Evidence in §6. fastembed 0.9.1 was checked to install and run on
-  Python 3.14.4.
-- **Text:** `natureOfBusiness` with whitespace normalised and repeated phrases collapsed. Embedding only the business
-  description is what the brief asks for in a first version.
-- **Fallback for the 39 companies with no description:** embed `"{industry}. {companyName}"` (only 4 lack both) and
-  set `embedding_source = 'fallback'`. They still appear on the portal and in other companies' panels, as "no lost
-  companies" requires. TODO: measure their quality separately.
-- **Cache keyed by `(model, sha256(text))`:** 169 distinct texts cover 1,953 companies, so the model runs about 90%
-  fewer times. Changing the model means changing the cache key, so a model change is a re-embed, not a migration.
+  384-d, the same size as the suggested model. Evidence in §6. The model is cached in `.cache/` rather than fastembed's
+  default temp directory, which gets cleared and would mean a surprise 240 MB re-download.
+- **Text:** `natureOfBusiness` with whitespace normalised and repeated phrases collapsed. Location stays in the text;
+  §6 explains why.
+- **Fallback for the 39 companies with no description:** embed `"{industry}. {companyName}"` (only 4 lack both, and
+  those get the name alone) and set `embedding_source = 'fallback'`. They still appear on the portal and in other
+  companies' panels, as "no lost companies" requires.
+- **Cache keyed by `(model, sha256(text))`.** Changing the model means changing the cache key, so a model change is a
+  re-embed, not a migration.
+- The model runs in a worker thread (`asyncio.to_thread`), so embedding doesn't block the consumer's event loop.
 
-### 3.5 API
+### 3.5 API (`similar/api.py`)
 
-`GET /companies/{registrationNumber}/similar?limit=4`
+`GET /companies/{registrationNumber}/similar?limit=4`. The ID is normalised exactly like the feed's (strip,
+uppercase), and `limit` is 1–20 with a default of 4 (the panel). Response and error table: see the README.
 
-The input is normalised (strip, uppercase) before validation. `limit` defaults to 4 (the panel) with a maximum of 20.
-
-```json
-{
-  "company": {"registrationNumber": "SYN-001550", "companyName": "…", "industry": "Food & Beverage",
-              "state": "Selangor", "natureOfBusiness": "…", "status": "active"},
-  "similar": [
-    {"registrationNumber": "SYN-000539", "companyName": "Seri Sejahtera Food Sdn. Bhd.",
-     "industry": "Food & Beverage", "state": "Johor", "similarity": 0.95}
-  ]
-}
-```
-
-| Case | Response |
-|---|---|
-| Found | 200, most similar first, ties by registration number |
-| Found but struck off | 200 with `status: "struck_off"` and active peers (assumption A5) |
-| Not found, or only a strike-off seen | 404 `{"error": "company_not_found"}` |
-| Malformed ID or `limit` | 422 |
-| Database unavailable | 503, so the portal can hide the panel and still render the page |
-
-`similarity` is cosine similarity: a ranking signal, not a probability.
+- **Ranking:** cosine distance, excluding the company itself and anything not `is_listed`. Ties, which are common
+  because many companies share a description, are broken by registration number, so a panel doesn't reshuffle
+  between page loads.
+- **Response:** the company itself (for the page header) plus, for each card, what the mock draws: name, industry,
+  state and registration number for the link. `similarity` is cosine similarity, a ranking signal and not a
+  probability.
+- **Failing fast:** the panel renders with the company page, so a slow database must not hang the page. Waiting for
+  a connection is capped at 2 s and each statement at 1 s; past that the API returns **503**
+  `service_unavailable`, and the portal can hide the panel. The API starts even when Postgres is down and recovers by
+  itself when it is back.
+- All errors share one shape: `{"error": <code>, "message": <text>}`.
 
 ## 4. Assumptions and product decisions
 
@@ -175,30 +159,37 @@ Where the brief is silent I made a call. Each one is cheap to reverse, and the "
 
 ## 5. Testing
 
-- **Unit:** the parser, with one test case taken straight from the feed for each row of §1.
-- **Reference model:** `eval/oracle.py` independently works out the expected final state (sort by source time, then
-  fold). The consumer works differently, applying conditional upserts in arrival order.
-- **Replay test:** shuffle the feed, duplicate 20% of messages, publish through real RabbitMQ, and assert the database
-  equals the oracle. Also assert: 2,000 companies, 8 struck off, 30 rejected, no "Unknown" or "X" names, every listed
-  company has an embedding.
-- **Golden cases:**
+`just test` runs **99 tests** (about 70 s). `just test-unit` runs the 53 that need no services. Integration tests use
+their own database and queue (`companies_test`, `company-events-test`), so they never touch the demo data.
 
-  | Company | Expected | What it tests |
-  |---|---|---|
-  | SYN-000675 | "Cold chain transport…" | Out-of-order arrival |
-  | SYN-001756 | "Pacific Prima Kopi", catering | An integer `1756` junk event, newer than the real one, must not be coerced |
-  | SYN-000829 | Real name, not "Unknown" | Event with no timestamp |
-  | SYN-001722 | Struck off | A `Z` timestamp compared correctly against `+08:00` |
-  | SYN-000509 | Real record | First message is truncated JSON |
-
-- **Failure tests:** stop Postgres mid-run (nothing acked, nothing lost, the consumer recovers); a poison message
-  doesn't block the ones after it.
-- **API:** contract tests for every row of the §3.5 table. Clicking through recommendations always returns valid
-  results.
+- **Parser** (`tests/unit/test_events.py`): one case per row of §1, mostly real lines copied from the feed, plus a
+  test that parses the whole feed and checks the profile.
+- **Reference model** (`eval/oracle.py`): independently works out the expected final state (sort by source time, then
+  fold). It shares the parser with the consumer, which has its own tests, but not the ordering logic: the consumer
+  applies conditional upserts in arrival order.
+- **Write path** (`tests/integration/test_store.py`): the feed replayed in arrival order and with three shuffled
+  orders including 20% redeliveries, each compared with the reference model, plus single-company scenarios. Each
+  scenario runs twice: with the stale-event pre-check, and with only the SQL guard.
+- **End to end** (`tests/integration/test_consumer_e2e.py`): the shuffled feed with redeliveries, published to a
+  real RabbitMQ queue, consumed, and compared with the reference model. Also checks that every message was settled
+  exactly once and every bad copy was recorded.
+- **Failure handling** (`tests/unit/test_consumer.py`): Postgres down means retry without acking; a bad message is
+  quarantined and acked; an unexpected error is requeued once, then quarantined.
+- **API contract** (`tests/integration/test_api.py`): the README company's panel, ordering and tie-breaks, ID
+  normalisation, struck-off companies never appearing in any of their peers' panels, the fallback companies,
+  clicking through 25 cards, every error code, and 503 when the database is unreachable.
+- **Mutation checks:** to show the tests can fail, I removed or weakened each guard by hand and confirmed a test
+  catches it: the newer-only guard, the strike-off guard, the tie rule, undated-as-`now()`, the struck-off filter,
+  self-exclusion and the tie-break. This found two real problems:
+  - The first suite still **passed with the SQL newer-only guard deleted**, because the Python pre-check was doing
+    the job. Hence the pre-check switch in the tests.
+  - Two edge cases were untested: a late, older strike-off moving `struck_off_at` backwards, and an undated upsert
+    after a strike-off-only row.
+- **Outage drill** (by hand): consumer running, feed published, `docker compose stop postgres` partway through, then
+  started again. The consumer backed off (0.5 s → 8 s), reconnected and finished. Result: 2,000/2,000 companies
+  identical to the reference model, 30 rejected, nothing lost.
 - **Quality regression:** `just eval --check` exits 1 if the chosen model's R-precision drops below 0.90 (it measures
   0.936).
-
-TODO: commands and current pass status.
 
 ## 6. Recommendation quality (deep dive)
 
@@ -228,7 +219,8 @@ with identical texts removed. That tests matching on meaning, which is what prod
 Klang Valley") puts SYN-000539 first, as in the mock, and a *parcel delivery across the Klang Valley* company at
 rank 4: the mock's Logistics card. `bge-small-en` got 768 results wrong across the benchmark, and 94% of those were
 from a different industry, pulled in by a shared city ("kindergarten in Ipoh" next to "cafes in Ipoh"). It groups by
-city and language, not by business.
+city and language, not by business. With MiniLM, the panel is the three Klang Valley cafés (English and Malay) and
+then a café in Kuantan. `tests/unit/test_embedding.py` encodes this failure as a test.
 
 **Where MiniLM still goes wrong (113 wrong results, 85% fewer):** mostly *parcel delivery* confused with freight,
 cold chain or packaging. The Malay word *bungkusan* means both "parcel" and "packaging".
@@ -242,43 +234,91 @@ cold chain or packaging. The Malay word *bungkusan* means both "parcel" and "pac
 The labels are used only for evaluation, never as features. Ranking by `industry` and then scoring on industry would
 be circular.
 
-Reproduce: `just eval` prints this table and the mock panel for every model. `just eval --check` is the regression gate
-for the chosen model.
+Reproduce: `just eval` prints this table and the mock panel for every model. `just eval --check` is the regression
+gate.
 
 ## 7. Latency
 
-TODO: p50/p95 for `/similar` at 2k rows with exact search. Measure exact search vs HNSW (latency **and** recall
-against exact) on synthetic 20k and 200k rows made by copying vectors with a little noise.
+`uv run python -m eval.latency`: 2,000 requests for random companies against `just serve` (one uvicorn worker), on
+a laptop that is also running Postgres, RabbitMQ and the load generator.
+
+| Concurrency | p50 | p95 | p99 | Throughput |
+|---|---|---|---|---|
+| 1 | 2.7 ms | 3.8 ms | 4.7 ms | 347 req/s |
+| 10 | 6.3 ms | 38.7 ms | 83.2 ms | 850 req/s |
+
+The SQL takes 1.7 ms (`EXPLAIN ANALYZE`: a sequential scan of 1,992 rows plus a top-N heapsort). The rest is HTTP,
+JSON and Python. The tail at concurrency 10 is one Python worker sharing the CPU with everything else, not Postgres.
+In production, run several workers.
 
 ## 8. At 10x the volume (~20k companies, ~25k events)
 
-- **Ingest:** writes give the same result in any order, so more consumers can run in parallel without
-  per-company ordering. Batch embedding calls. The text-hash cache makes repeat descriptions free.
-- **Query:** exact search at 20k is expected to stay in the low milliseconds (TODO: confirm in §7). Beyond that,
-  add HNSW and pgvector 0.8's `hnsw.iterative_scan`, so filters (struck-off, the company itself) don't shrink the
-  results; tune `ef_search` by measured recall.
-- **Read path:** cache panels per company, invalidated when that company or a neighbour changes. Use a connection
-  pool, and read replicas if traffic needs them.
-- **Re-embedding on a model change:** a backfill job keyed by `(model, text_hash)`; switch over once it is complete.
+**Query.** `uv run python -m eval.scale` builds synthetic tables from noisy copies of the real vectors and compares
+exact search with an HNSW index (m=16, ef_construction=64). Recall@10 is measured against exact search.
+
+| Rows | Exact p50 / p95 | HNSW p50 / p95 | HNSW recall@10 | HNSW build |
+|---|---|---|---|---|
+| 20k (10x) | 5.4 / 8.0 ms | 0.5 / 0.7 ms | 0.96 | 3.4 s |
+| 200k (100x) | 32 / 34 ms | 2.9 / 5.0 ms | 0.92 (ef_search=40) – 0.95 (ef_search=100) | 72 s |
+
+- **At 10x I would not add an index.** About 5 ms is fine for the panel, and exact search keeps the results exact
+  and in a fixed order.
+- **Around 100x, add HNSW, but the query has to change too.** The first benchmark run showed HNSW exactly as fast as
+  exact search with perfect recall, which meant the index was never used. `EXPLAIN` confirmed it: the service's query
+  shape (a self-join, plus the `registration_number` tie-break in `ORDER BY`) forces a full scan. The index-friendly
+  shape takes the query vector from a scalar subquery and orders by distance alone. It would become two stages: HNSW
+  picks candidates, then an outer query sorts them by `(distance, registration_number)`. With approximate search,
+  the order among tied companies at the cut-off is best effort. The benchmark now asserts that the plan uses the
+  index, so this can't silently regress.
+- **Index settings:** use `hnsw.iterative_scan` (pgvector 0.8) so filtering out struck-off companies doesn't shrink
+  the results, and tune `ef_search` by measured recall. Parallel index builds need more than Docker's default 64 MB
+  `/dev/shm` (`shm_size`).
+
+**Ingest.**
+- Writes give the same result in any order and are protected by row locks, so more consumers can run in parallel
+  without per-company ordering. The tests show the SQL guard is correct on its own, but they don't yet run truly
+  concurrent consumers (§9).
+- The text-hash cache means a repeated description costs nothing: 213 model calls for 2,518 events. At 10x, embed
+  new texts in batches instead of one at a time.
+
+**Read path.** Several uvicorn workers; a connection pool sized to them; panels cached per company, invalidated when
+that company or one of its neighbours changes.
+
+**Re-embedding on a model change:** a backfill job keyed by `(model, text_hash)`; switch over once it is complete.
 
 ## 9. What's left / next
 
-- TODO: fill in from the build.
-- Rerank by location (`state`) and company size once those signals are trusted, as a reranking step on top of
-  business similarity, not inside the embedding.
-- Better handling of fallback (no-description) companies.
-- Monitoring: rejected-events rate by reason, consumer lag, embedding cache hit rate, `/similar` p95, and the share
-  of fallback embeddings.
+- **Truly concurrent consumers:** add a test with several consumers on one queue. The guard is designed and tested
+  for it, but only one consumer at a time has been run.
+- **The two-stage HNSW query (§8):** needed only past roughly 100k companies.
+- **Fallback quality:** the 39 companies with no description use industry + name. Their match quality isn't
+  measured, and the 4 with neither field get name-only matches.
+- **Location:** rerank by `state` or distance as a separate signal, rather than letting the city in the text decide.
+- **Operations:**
+  - Metrics: consumer lag, rejected events by reason, cache hit rate, `/similar` p95, the share of fallback
+    embeddings.
+  - Structured logs.
+  - A tool to replay quarantined events after a fix.
+  - A real migration tool for schema changes.
+- **Deployment:** container images for the consumer and the API. Today they run with `uv`.
 
 ## 10. Use of AI tools
 
-**Claude Code (Claude Opus 5.5)**, used as a pair programmer for analysis and drafting:
-- Profiled `data/feed.jsonl` and found the data-quality issues in §1.
-- Proposed the event rules in §3.1. The design moved twice when a weakness turned up: field-by-field merge to full
-  snapshots, then a single version column to a separate `struck_off_at`.
-- Built `eval/`: the activity labels (`concepts.py`), the reference fold (`oracle.py`) and the model comparison
-  (`bakeoff.py`). Ran the comparison and the error analysis in §6.
-- Drafted this document.
+**Claude Code (Claude Opus 5.5)**, used as a pair programmer throughout. I made the product and stack decisions
+(psycopg with hand-written SQL, FastAPI, uv + just, tests against the compose services, local commits only).
+
+- **Analysis:**
+  - Profiled `data/feed.jsonl` and found the data-quality issues in §1.
+  - Built `eval/` (activity labels, reference model, model comparison) and ran the evaluation in §6.
+- **Design:** proposed the event rules in §3.1. They changed twice when a weakness turned up: field-by-field merge
+  became full snapshots, then a single version column became a separate `struck_off_at`.
+- **Build:** wrote the parser, embedding module, schema, write path, consumer, API, tests and benchmarks, and
+  drafted this document and the README.
+- **Checking its own work:**
+  - Ran mutation checks, which exposed the untested SQL guard (§5).
+  - A failing unit test caught a bug in the consumer's counts of rejected messages (`None` was ambiguous), fixed with
+    a sentinel value.
+  - The scale benchmark exposed the query shape that can't use HNSW (§8).
 
 **ChatGPT**, used for early architecture brainstorming:
 - Adopted: the newer-only conditional upsert, ack after commit, the split between permanent and temporary failures,
@@ -289,10 +329,9 @@ against exact) on synthetic 20k and 200k rows made by copying vectors with a lit
   - Revenue and geography weighting for an 11M-company registry: out of scope for this brief.
 
 **How the AI output was checked:**
-- Every count in this document comes from a script run against the feed, not from a model's summary. Two of my own
-  early estimates were wrong and were corrected this way.
-- The golden cases in §5 were checked against the raw feed lines.
-- §6 is reproducible with `just eval`.
+- Every count and timing in this document comes from a script or test run against the feed, not from a model's
+  summary. Two of my own early estimates were wrong and were corrected this way.
+- §6–8 are reproducible with `just eval`, `eval.latency` and `eval.scale`.
 
-<!-- TODO before submitting: add the AI use during the build phase, and keep this line only once it's true: -->
+<!-- Keep this line only once it's true: -->
 I can explain and defend every part of this submission.
