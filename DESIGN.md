@@ -279,14 +279,21 @@ here, except for the 39 companies with no description: 82% of their cards are in
 stands in for production, where descriptions are free text and rarely identical.
 
 **Options tested but not adopted:**
-- Boosting same-`industry` candidates at query time (+0.1 to cosine similarity): R-precision 0.94 → 0.96, city leak
-  0.9% → 0.2%, and the no-description companies' same-industry cards 82% → 92%. It's cheap (one term in the
-  `ORDER BY`). **Not adopted, mainly because it hides companies with no industry.** They can never get the boost, so
-  they sink below every boosted candidate: 74 of the 102 vanish from every panel (never-shown overall 26 → 98), and
-  their average appearances fall from 3.9 to 0.4. That breaks "no lost companies". Also: visible panels are already
-  right, `industry` is unvalidated upstream data, and part of the gain is circular, because the benchmark's relevance
-  grades come from the same field. It's the first thing I'd try once real, non-duplicated descriptions are flowing, behind an A/B test
-  on click-through.
+- **Using `industry` in the ranking** (tested, not adopted):
+  - *Boost same-industry candidates* (+0.1 to cosine similarity): R-precision 0.94 → 0.96, cross-language 88% → 93%,
+    city leak 0.9% → 0.2%, and the no-description companies' same-industry cards 82% → 92%. But it **hides companies
+    with no industry**: they never get the boost and sink below every boosted candidate. 74 of the 102 vanish from
+    every panel (never-shown overall 26 → 98). That breaks "no lost companies".
+  - *Penalise only a known, different industry* (−0.1 when both are set and differ): the same quality gains, and
+    coverage unchanged (26 never shown; 1 of the 102 no-industry companies).
+  - **Why not ship the second one:** this benchmark can only show its upside. In the synthetic feed every activity
+    belongs to exactly one industry, so a cross-industry neighbour is wrong by construction. In a real registry,
+    similar businesses often sit under different industry codes (a bakery under F&B or Manufacturing, IT support
+    under Technology or Professional Services), and `industry` is unvalidated upstream data. That's exactly where the
+    penalty would hurt, and offline evaluation here can't see it. The visible gain on this feed is limited to the 39
+    no-description companies, and the brief says description matching is enough for a first version. So it's a
+    ready candidate for an A/B test on click-through, not a default. It's one term in the `ORDER BY`:
+    `+ 0.1 * coalesce(c.industry <> t.industry, false)::int`.
 - Removing city names before embedding: +1 point R-precision for the multilingual models, but it depends on a list of
   this generator's 9 cities. Not worth that coupling.
 - **mpnet** (the trade-off I weighed hardest): +2 points R-precision and clearly better across languages (99% vs
@@ -296,7 +303,7 @@ stands in for production, where descriptions are free text and rarely identical.
   the row, so every vector is stored out of line (TOAST) and fetched separately during the scan. `halfvec(768)`
   (16-bit) stays in the row and searches in 0.94 ms. So the upgrade path is mpnet + `halfvec`, and what it really
   costs is RAM, embedding time and download size. I kept MiniLM: the gain doesn't show on this feed, and the
-  industry boost below closes most of the gap. I'd revisit it with real free-text descriptions.
+  industry penalty below would close most of the gap. I'd revisit it with real free-text descriptions.
 - **Half precision (`halfvec`) for MiniLM:** identical scores to 3 decimals and half the storage. Not needed at this
   size, but free at 100x (§8).
 - **Embedding post-processing** (unsupervised, no labels): centring the vectors gives +1 point cross-language;
