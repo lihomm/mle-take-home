@@ -33,3 +33,7 @@ test *args:
 # Run only the tests that need no services.
 test-unit:
     uv run pytest tests/unit
+
+# Serve the similar-companies API on http://localhost:8000 (docs at /docs).
+serve *args:
+    uv run uvicorn similar.api:app --port 8000 {{args}}
