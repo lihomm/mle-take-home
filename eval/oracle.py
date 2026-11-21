@@ -46,13 +46,15 @@ def fold(lines: list[str]) -> tuple[dict[str, Company], list[tuple[int, str]]]:
     for _, ev in events:
         current = state.get(ev.registration_number)
         ts = ev.updated_at or NEG_INF
-        if current is not None and not ts > current.updated_at:
-            continue  # same or older than what we have; undated events only ever create
         match ev:
             case StruckOff():
-                if current is not None:  # in time order, a strike-off before any profile has nothing to hide yet
+                # In time order, a strike-off before any profile has nothing to hide yet. At an exact tie with the
+                # profile, the strike-off wins (same as the database's is_listed rule).
+                if current is not None and ts >= current.updated_at:
                     current.updated_at, current.status = ts, "struck_off"
             case Upsert():
+                if current is not None and not ts > current.updated_at:
+                    continue  # same or older than what we have; undated events only ever create
                 state[ev.registration_number] = Company(
                     ev.company_name, ev.nature_of_business, ev.industry, ev.state, ts, "active")
     return state, rejected
