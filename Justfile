@@ -17,3 +17,7 @@ down:
 # Replay the registry feed onto the company-events queue.
 publish:
     uv run python -m producer.publish
+
+# Compare embedding models against the feed's ground truth (add --check for the regression gate).
+eval *args:
+    uv run python -m eval.bakeoff {{args}}

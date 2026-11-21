@@ -1,0 +1,298 @@
+# Design: Similar Companies service
+
+> **Status: skeleton.** Decisions and evidence below come from profiling the feed and an offline embedding bake-off,
+> done before writing the service. Items marked **TODO** are filled in once the code exists. Numbers without a TODO
+> are measured.
+
+## TL;DR
+
+- A consumer turns `company-events` into one row per company in Postgres. Each event is applied only if its source
+  time is **newer** than what is stored, so duplicates, redeliveries and out-of-order events all end in the same state
+  no matter the arrival order.
+- Malformed messages are written to a `rejected_events` table and acked, so one bad message can't block the queue.
+- Descriptions are embedded with **`paraphrase-multilingual-MiniLM-L12-v2`** (384-d, CPU, via fastembed), not the
+  suggested `bge-small-en-v1.5`. About half the feed is in Malay. On a ground-truth benchmark built from the feed, the
+  multilingual model ranks the right businesses first **0.94** of the time against **0.42** for `bge-small-en`. The
+  example panel in the brief reproduces exactly with `bge-small-en`, including its wrong Logistics card.
+- `GET /companies/{registrationNumber}/similar` runs an exact cosine search in pgvector, excluding the company itself
+  and struck-off companies, with ties broken by registration number.
+
+## 1. What the feed actually contains
+
+Profiled from `data/feed.jsonl` (2,518 messages, 2,000 companies, SYN-000001 to SYN-002000 with no gaps).
+
+| Finding | Count | Handling (§3) |
+|---|---|---|
+| Byte-identical duplicate messages | 68 | Newer-only write is a no-op on repeat |
+| Older event arrives after a newer one (same company) | 66 | Compare parsed `updatedAt`, not arrival order |
+| `updatedAt` formats: `+08:00` / `Z` / no offset / epoch ms (int) / missing | 2,428 / 28 / 14 / 30 / 7 | Parse all to UTC; no offset = MYT (+08:00) |
+| Events with no `updatedAt` (all `{"companyName": "Unknown"}`) | 7 | Create-only, never overwrite |
+| Registration number lowercase or padded (`" syn-000949 "`) | 49 | Strip + uppercase, validate `^SYN-\d{6}$` |
+| Registration number missing, or an integer with junk data (`119`, `"X"`, `"Trading"`) | 7 + 3 | Reject; never coerce (see SYN-001756 in §6) |
+| `null` message / truncated JSON | 6 / 5 | Reject |
+| Upsert with `data` missing or a string | 5 + 4 | Reject |
+| `company-struck-off` events | 8 | Hidden from recommendations |
+| Companies with no usable `natureOfBusiness` (null/empty) in any event | 39 | Fallback embedding text (§3.4) |
+| Descriptions that are one phrase repeated (up to 3,359 chars) | 7 | Collapse the repetition before embedding |
+| `state` written 47 different ways (casing); `state` / `industry` null in final state | 49 / 102 | Canonicalise casing; return null as null |
+| Extra fields `source` / `ingestedBy` | 38 / 37 | Ignored (kept in raw payload) |
+
+Result of replaying the feed through the reference fold (`eval/oracle.py`): **2,000 companies (1,992 active, 8 struck
+off), 30 rejected messages, no company named "Unknown" or "X".**
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+    Q[(RabbitMQ<br/>company-events)] --> C[Consumer<br/>parse → validate → embed → upsert → ack]
+    C -->|valid| PG[(Postgres + pgvector<br/>companies, embeddings)]
+    C -->|invalid| RJ[(rejected_events)]
+    M[Embedding model<br/>MiniLM-L12 multilingual] --- C
+    API[FastAPI<br/>GET /companies/id/similar] --> PG
+    Portal --> API
+```
+
+TODO: module layout (`consumer/`, `service/`, `eval/`, `tests/`).
+
+## 3. Decisions
+
+### 3.1 Event semantics: newer source time wins
+
+- **Upserts are full snapshots.** The newest `updatedAt` wins for the whole profile. I first considered merging
+  field by field, but that only gives an order-independent result if you also track a timestamp per field. Snapshots
+  always do. On this feed both give the same result: no newer event ever nulls a value an older one set.
+- **One SQL statement enforces it:**
+  `INSERT … ON CONFLICT (registration_number) DO UPDATE SET … WHERE companies.profile_updated_at < EXCLUDED.profile_updated_at`.
+  The row lock taken by `ON CONFLICT` keeps this correct with concurrent consumers.
+- **Equal timestamps:** first one applied wins (strict `<`). The feed has no same-time events with different content.
+- **Missing `updatedAt`:** stored as `-infinity`. The event can create a row but never overwrite one, since
+  `-infinity < -infinity` is false.
+- **Struck-off has its own column** (`struck_off_at = GREATEST(existing, event)`). A company is listed when
+  `struck_off_at IS NULL OR profile_updated_at > struck_off_at`. Keeping the two columns separate means the result
+  doesn't depend on order: if a strike-off arrives before the company's first upsert, the older upsert still can't
+  revive it, and its name is still kept.
+- **`message_id` is not what makes processing safe.** It is `sha256(body)`, so it only matches byte-identical
+  repeats; the same event with a `Z` timestamp gets a different ID. Comparing timestamps is the real protection.
+  `message_id` is stored on rejected events for tracing.
+
+### 3.2 Delivery and failure handling
+
+- Manual ack, **after** the database commit. A crash between commit and ack causes a redelivery, which is a no-op.
+- **Permanent failures** (parse or validation errors) are inserted into `rejected_events` (raw body, reason,
+  `message_id`), then acked.
+- **Temporary failures** (database down): not acked. The consumer backs off and reconnects, and RabbitMQ redelivers.
+  An unexpected exception on a message that has already been redelivered is quarantined, so it can't loop forever.
+- The queue is declared exactly as the registry team does: `durable=True`, no arguments. A dead-letter exchange would
+  need `x-dead-letter-*` arguments, which RabbitMQ refuses (`PRECONDITION_FAILED`) on a queue we don't own. That is
+  why quarantine lives in Postgres.
+- Prefetch: TODO (bounded, e.g. 64).
+
+### 3.3 Schema (draft)
+
+```sql
+CREATE TABLE companies (
+  registration_number  text PRIMARY KEY,           -- normalised SYN-NNNNNN
+  company_name         text,                        -- null only for a strike-off seen before any upsert
+  nature_of_business   text,
+  industry             text,
+  state                text,                        -- canonical casing
+  profile_updated_at   timestamptz NOT NULL DEFAULT '-infinity',
+  struck_off_at        timestamptz,
+  text_hash            text,                        -- sha256 of the text that was embedded
+  embedding_source     text CHECK (embedding_source IN ('description', 'fallback')),
+  embedding            vector(384)
+);
+
+CREATE TABLE embeddings (                          -- cache: 169 distinct texts for 1,953 companies
+  model      text,
+  text_hash  text,
+  embedding  vector(384) NOT NULL,
+  PRIMARY KEY (model, text_hash)
+);
+
+CREATE TABLE rejected_events (
+  id bigserial PRIMARY KEY, message_id text, body bytea NOT NULL,
+  reason text NOT NULL, received_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+TODO: indexes, plus an HNSW index if the benchmark in §8 justifies one.
+
+### 3.4 Embeddings
+
+- **Model: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`** through fastembed (ONNX, CPU). It is
+  384-d, the same size as the suggested model. Evidence in §6. fastembed 0.9.1 was checked to install and run on
+  Python 3.14.4.
+- **Text:** `natureOfBusiness` with whitespace normalised and repeated phrases collapsed. Embedding only the business
+  description is what the brief asks for in a first version.
+- **Fallback for the 39 companies with no description:** embed `"{industry}. {companyName}"` (only 4 lack both) and
+  set `embedding_source = 'fallback'`. They still appear on the portal and in other companies' panels, as "no lost
+  companies" requires. TODO: measure their quality separately.
+- **Cache keyed by `(model, sha256(text))`:** 169 distinct texts cover 1,953 companies, so the model runs about 90%
+  fewer times. Changing the model means changing the cache key, so a model change is a re-embed, not a migration.
+
+### 3.5 API
+
+`GET /companies/{registrationNumber}/similar?limit=4`
+
+The input is normalised (strip, uppercase) before validation. `limit` defaults to 4 (the panel) with a maximum of 20.
+
+```json
+{
+  "company": {"registrationNumber": "SYN-001550", "companyName": "…", "industry": "Food & Beverage",
+              "state": "Selangor", "natureOfBusiness": "…", "status": "active"},
+  "similar": [
+    {"registrationNumber": "SYN-000539", "companyName": "Seri Sejahtera Food Sdn. Bhd.",
+     "industry": "Food & Beverage", "state": "Johor", "similarity": 0.95}
+  ]
+}
+```
+
+| Case | Response |
+|---|---|
+| Found | 200, most similar first, ties by registration number |
+| Found but struck off | 200 with `status: "struck_off"` and active peers (assumption A5) |
+| Not found, or only a strike-off seen | 404 `{"error": "company_not_found"}` |
+| Malformed ID or `limit` | 422 |
+| Database unavailable | 503, so the portal can hide the panel and still render the page |
+
+`similarity` is cosine similarity: a ranking signal, not a probability.
+
+## 4. Assumptions and product decisions
+
+Where the brief is silent I made a call. Each one is cheap to reverse, and the "If wrong" column says how.
+
+| # | Decision | Why | If wrong |
+|---|---|---|---|
+| A1 | `updatedAt` with no offset is Malaysia time (+08:00) | All 14 such values sit among `+08:00` neighbours and only line up with them under +08:00. Read as UTC they would be 8 hours out of line with their neighbours. | Change one constant |
+| A2 | Integer `updatedAt` is epoch **milliseconds** | All 30 decode to 14 Aug 2026, inside the minute of their neighbours. Read as seconds they would be in the year 58,000. | Reject them instead |
+| A3 | An upsert is a full snapshot of the company; a null field means "unknown at the source" | The only simple rule that gives the same result in any arrival order (§3.1). No newer event in the feed nulls an older value, so nothing is lost. | Per-field versions |
+| A4 | An upsert **newer** than a strike-off re-lists the company. An older one never does. | Strike-offs can be reversed, and a newer upsert is the source saying the company is back. We can't tell a reversal from an upstream mistake, so we follow the source's own clock, the same rule as everything else. No upsert in this feed comes after a strike-off, so this changes no current result. | Make strike-off final: one `WHERE` condition |
+| A5 | A struck-off company's own page returns **200** with `status: "struck_off"` and its active peers | People open a struck-off company's page for due diligence on a counterparty. "Active companies like this one" is the useful lead-generation answer. A 410 would make the portal special-case the page and break click-through. Struck-off companies never appear in *other* companies' panels. | Return 410; the portal hides the panel |
+| A6 | An integer registration number is invalid, even when it looks like one (`1756`) | All 3 carry junk (`"X"`, `"Trading"`) and are newer than the real record. Coercing one would overwrite SYN-001756 permanently. | Coerce after confirming with the registry team |
+| A7 | Similarity uses the business description only, not location | Brief: "nature of business is enough for a first version". §6 shows location in the text *hurts* matching. | Rerank by `state` (§9) |
+| A8 | A company with no description is still listed, with a fallback embedding of industry + name | "No lost companies." A rough match is better than the company vanishing, and the `embedding_source` flag lets us measure or filter it later. | Exclude fallback rows from other companies' panels |
+
+## 5. Testing
+
+- **Unit:** the parser, with one test case taken straight from the feed for each row of §1.
+- **Reference model:** `eval/oracle.py` independently works out the expected final state (sort by source time, then
+  fold). The consumer works differently, applying conditional upserts in arrival order.
+- **Replay test:** shuffle the feed, duplicate 20% of messages, publish through real RabbitMQ, and assert the database
+  equals the oracle. Also assert: 2,000 companies, 8 struck off, 30 rejected, no "Unknown" or "X" names, every listed
+  company has an embedding.
+- **Golden cases:**
+
+  | Company | Expected | What it tests |
+  |---|---|---|
+  | SYN-000675 | "Cold chain transport…" | Out-of-order arrival |
+  | SYN-001756 | "Pacific Prima Kopi", catering | An integer `1756` junk event, newer than the real one, must not be coerced |
+  | SYN-000829 | Real name, not "Unknown" | Event with no timestamp |
+  | SYN-001722 | Struck off | A `Z` timestamp compared correctly against `+08:00` |
+  | SYN-000509 | Real record | First message is truncated JSON |
+
+- **Failure tests:** stop Postgres mid-run (nothing acked, nothing lost, the consumer recovers); a poison message
+  doesn't block the ones after it.
+- **API:** contract tests for every row of the §3.5 table. Clicking through recommendations always returns valid
+  results.
+- **Quality regression:** `just eval --check` exits 1 if the chosen model's R-precision drops below 0.90 (it measures
+  0.936).
+
+TODO: commands and current pass status.
+
+## 6. Recommendation quality (deep dive)
+
+**Ground truth.** Each description is one of **43 business activities** × language (English or Malay) × an optional
+city, e.g. "Operating cafes and coffee shops in Ipoh" and "Mengusahakan kedai kopi dan kafe di Penang". Each activity
+always maps to one industry. `eval/concepts.py` maps every description to its activity, which labels each pair of
+companies 2 = same activity, 1 = same industry, 0 = otherwise. No manual relevance judgements are needed, the labels
+can be audited, and the script fails if a description is unlabelled.
+
+**The first benchmark was flawed.** At the panel level (each company's top 4), every model scored about 1.0,
+including a bag-of-words baseline. Every activity has more than 4 companies with *identical* text, so the top 4 is
+filled by copy-paste twins. The benchmark used instead ranks the **169 distinct descriptions** against each other,
+with identical texts removed. That tests matching on meaning, which is what production free text needs.
+
+| Model | Same-activity R-precision | Other-language variant in top 5 | City leak@5 | NDCG@10 |
+|---|---|---|---|---|
+| Hashed bag-of-words (baseline) | 0.39 | 3% | 0.2% | 0.61 |
+| `BAAI/bge-small-en-v1.5` (suggested) | 0.42 | 18% | 6.9% | 0.64 |
+| **`paraphrase-multilingual-MiniLM-L12-v2`** | **0.94** | **77%** | **0.9%** | **0.88** |
+| `paraphrase-multilingual-mpnet-base-v2` (768-d) | 0.96 | 79% | 0.4% | 0.91 |
+| `potion-multilingual-128M` (static) | 0.75 | 50% | 2.0% | 0.80 |
+
+- **R-precision:** with R other variants of the same activity, the share of the top R that are those variants.
+- **City leak:** the share of the top 5 that share the query's city but not its activity.
+
+**The README panel reproduces this failure.** Running `bge-small-en` on SYN-001550 ("…cafes and coffee shops in the
+Klang Valley") puts SYN-000539 first, as in the mock, and a *parcel delivery across the Klang Valley* company at
+rank 4: the mock's Logistics card. `bge-small-en` got 768 results wrong across the benchmark, and 94% of those were
+from a different industry, pulled in by a shared city ("kindergarten in Ipoh" next to "cafes in Ipoh"). It groups by
+city and language, not by business.
+
+**Where MiniLM still goes wrong (113 wrong results, 85% fewer):** mostly *parcel delivery* confused with freight,
+cold chain or packaging. The Malay word *bungkusan* means both "parcel" and "packaging".
+
+**Options tested but not adopted:**
+- Removing city names before embedding: +1 point R-precision for the multilingual models, but it depends on a list of
+  this generator's 9 cities. Not worth that coupling.
+- mpnet: +2 points, but twice the dimensions and a ~1 GB model.
+
+**Limits:** the data is synthetic and template-generated, so these scores are an upper bound for real registry text.
+The labels are used only for evaluation, never as features. Ranking by `industry` and then scoring on industry would
+be circular.
+
+Reproduce: `just eval` prints this table and the mock panel for every model. `just eval --check` is the regression gate
+for the chosen model.
+
+## 7. Latency
+
+TODO: p50/p95 for `/similar` at 2k rows with exact search. Measure exact search vs HNSW (latency **and** recall
+against exact) on synthetic 20k and 200k rows made by copying vectors with a little noise.
+
+## 8. At 10x the volume (~20k companies, ~25k events)
+
+- **Ingest:** writes give the same result in any order, so more consumers can run in parallel without
+  per-company ordering. Batch embedding calls. The text-hash cache makes repeat descriptions free.
+- **Query:** exact search at 20k is expected to stay in the low milliseconds (TODO: confirm in §7). Beyond that,
+  add HNSW and pgvector 0.8's `hnsw.iterative_scan`, so filters (struck-off, the company itself) don't shrink the
+  results; tune `ef_search` by measured recall.
+- **Read path:** cache panels per company, invalidated when that company or a neighbour changes. Use a connection
+  pool, and read replicas if traffic needs them.
+- **Re-embedding on a model change:** a backfill job keyed by `(model, text_hash)`; switch over once it is complete.
+
+## 9. What's left / next
+
+- TODO: fill in from the build.
+- Rerank by location (`state`) and company size once those signals are trusted, as a reranking step on top of
+  business similarity, not inside the embedding.
+- Better handling of fallback (no-description) companies.
+- Monitoring: rejected-events rate by reason, consumer lag, embedding cache hit rate, `/similar` p95, and the share
+  of fallback embeddings.
+
+## 10. Use of AI tools
+
+**Claude Code (Claude Opus 5.5)**, used as a pair programmer for analysis and drafting:
+- Profiled `data/feed.jsonl` and found the data-quality issues in §1.
+- Proposed the event rules in §3.1. The design moved twice when a weakness turned up: field-by-field merge to full
+  snapshots, then a single version column to a separate `struck_off_at`.
+- Built `eval/`: the activity labels (`concepts.py`), the reference fold (`oracle.py`) and the model comparison
+  (`bakeoff.py`). Ran the comparison and the error analysis in §6.
+- Drafted this document.
+
+**ChatGPT**, used for early architecture brainstorming:
+- Adopted: the newer-only conditional upsert, ack after commit, the split between permanent and temporary failures,
+  and an explicit API error contract.
+- Not adopted:
+  - A `processed_messages` table as the duplicate protection: `message_id` only matches byte-identical repeats (§3.1).
+  - Using `bge-small-en` without testing it (§6).
+  - Revenue and geography weighting for an 11M-company registry: out of scope for this brief.
+
+**How the AI output was checked:**
+- Every count in this document comes from a script run against the feed, not from a model's summary. Two of my own
+  early estimates were wrong and were corrected this way.
+- The golden cases in §5 were checked against the raw feed lines.
+- §6 is reproducible with `just eval`.
+
+<!-- TODO before submitting: add the AI use during the build phase, and keep this line only once it's true: -->
+I can explain and defend every part of this submission.
