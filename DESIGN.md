@@ -223,19 +223,33 @@ including a bag-of-words baseline. Every activity has more than 4 companies with
 filled by copy-paste twins. The benchmark used instead ranks the **169 distinct descriptions** against each other,
 with identical texts removed. That tests matching on meaning, which is what production free text needs.
 
-| Model | Same-activity R-precision | Other-language variant in top 5 | City leak@5 | NDCG@10 |
+| Model | Same-activity R-precision | Cross-language: no wrong business above the translation | City leak@5 | NDCG@10 |
 |---|---|---|---|---|
-| Hashed bag-of-words (baseline) | 0.39 | 3% | 0.2% | 0.61 |
-| `BAAI/bge-small-en-v1.5` (suggested) | 0.42 | 18% | 6.9% | 0.64 |
-| **`paraphrase-multilingual-MiniLM-L12-v2`** | **0.94** | **77%** | **0.9%** | **0.88** |
-| `paraphrase-multilingual-mpnet-base-v2` (768-d) | 0.96 | 79% | 0.4% | 0.91 |
-| `potion-multilingual-128M` (static) | 0.75 | 50% | 2.0% | 0.80 |
-| `embeddinggemma-300m`, best of 3 prompts (768-d, 1.2 GB) | 0.88 | 62% | 1.1% | 0.82 |
-| `Qwen3-Embedding-0.6B` (quantised, with an instruction; 1 GB) | 0.69 | 75% | 9.8% | 0.77 |
-| `multilingual-e5-large` (`query:` prefix; 1024-d, 2.2 GB) | 0.61 | 33% | 0.0% | 0.75 |
+| Hashed bag-of-words (baseline) | 0.39 | 12% | 0.2% | 0.61 |
+| `BAAI/bge-small-en-v1.5` (suggested) | 0.42 | 17% | 6.9% | 0.64 |
+| **`paraphrase-multilingual-MiniLM-L12-v2`** | **0.94** | **88%** | **0.9%** | **0.88** |
+| `paraphrase-multilingual-mpnet-base-v2` (768-d) | 0.96 | 99% | 0.4% | 0.91 |
+| `potion-multilingual-128M` (static) | 0.75 | 73% | 2.0% | 0.80 |
+| `embeddinggemma-300m`, best of 3 prompts (768-d, 1.2 GB) | 0.88 | 89% | 1.1% | 0.82 |
+| `Qwen3-Embedding-0.6B` (quantised, with an instruction; 1 GB) | 0.69 | 72% | 9.8% | 0.77 |
+| `multilingual-e5-large` (`query:` prefix; 1024-d, 2.2 GB) | 0.61 | 42% | 0.0% | 0.75 |
 
 - **R-precision:** with R other variants of the same activity, the share of the top R that are those variants.
+- **Cross-language:** for each description, take the first variant of the same activity in the *other* language,
+  and ask whether every result ranked above it is also the right activity. In other words: does the language barrier
+  ever let a wrong business beat the right one?
 - **City leak:** the share of the top 5 that share the query's city but not its activity.
+
+**The first cross-language metric was flawed too.** It asked whether the other-language variant was in the top 5,
+and MiniLM scored 77%. Of its 36 misses, 33 had a top 5 made up entirely of *correct* results: the same business in
+the same language in other cities ("parcel delivery across Ipoh, Melaka, Kuantan…"). Only 3 had a wrong business in
+the top 5. The metric above counts only real failures. It also separates the two multilingual models, which the old
+one hid (77% vs 79% became 88% vs 99%). Two things remain for MiniLM:
+- **A language gap:** the same activity scores 0.81 on average in the same language (other city) but 0.69 across
+  languages (other city). A translation only catches up when it names the same city (0.81).
+- **Free translations:** the generator's Malay isn't always literal. "Kedai runcit barangan keperluan harian" (a
+  shop selling daily necessities) vs "Mini market selling groceries and household goods" scores 0.51, and the
+  weakest pair, parcel delivery in Seremban, scores 0.29.
 
 **The README panel reproduces this failure.** Running `bge-small-en` on SYN-001550 ("…cafes and coffee shops in the
 Klang Valley") puts SYN-000539 first, as in the mock, and a *parcel delivery across the Klang Valley* company at
@@ -245,7 +259,8 @@ city and language, not by business. With MiniLM, the panel is the three Klang Va
 then a café in Kuantan. `tests/unit/test_embedding.py` encodes this failure as a test.
 
 **Newer, larger models are worse here.** EmbeddingGemma, Qwen3-Embedding and multilingual-e5 are 3–10× larger and
-rank higher on public leaderboards, yet all score below MiniLM, mostly on cross-language matching. I gave each its
+rank higher on public leaderboards, yet all score below MiniLM on R-precision, and Qwen3 and e5 also on
+cross-language matching. I gave each its
 documented prompt; that helped Gemma (0.83 → 0.88) but not enough. The likely reason: the `paraphrase-multilingual`
 models were trained on parallel sentences specifically so that a sentence and its translation land on the same
 vector, which is this feed's main difficulty. The newer models are tuned for search (a question finding a passage)
@@ -272,7 +287,9 @@ stands in for production, where descriptions are free text and rarely identical.
   on click-through.
 - Removing city names before embedding: +1 point R-precision for the multilingual models, but it depends on a list of
   this generator's 9 cities. Not worth that coupling.
-- mpnet: +2 points, but twice the dimensions and a ~1 GB model. Averaging MiniLM and mpnet: no better than mpnet.
+- mpnet: +2 points R-precision and clearly better across languages (99% vs 88%), but 4.5× the model size (1 GB) and
+  twice the dimensions, so twice the storage and search work per row. On this feed's visible panels it changes
+  nothing (they're already all same-activity). Averaging MiniLM and mpnet: no better than mpnet.
 - Training a model on these labels: it would be training on the test set. With 169 template-generated texts, it
   would learn the generator, not Malaysian business descriptions.
 
@@ -298,6 +315,12 @@ The SQL takes about 1.3 ms (a sequential scan of 1,992 rows plus a top-N heapsor
 from the client). The rest is HTTP,
 JSON and Python. The tail at concurrency 10 is one Python worker sharing the CPU with everything else, not Postgres.
 In production, run several workers.
+
+**Freshness** (the portal wants "the latest information"): from publishing an upsert to its row being committed with
+an embedding, with the consumer idle, takes **p50 9.9 ms / p95 11.7 ms** for a new description (the embedding is
+computed) and **p50 3.3 ms / p95 5.1 ms** when the description is already cached. This was a one-off run on a
+scratch queue and database. Under a backlog, freshness is the queue depth divided by throughput (about 210
+messages/s for the whole feed, sequential), which is what the consumer-lag alert in §9 watches.
 
 ## 8. At 10x the volume (~20k companies, ~25k events)
 
@@ -344,6 +367,10 @@ that company or one of its neighbours changes.
 - **Exposure:** 26 listed companies still appear in no panel (§3.5). Guaranteeing every company a slot would need
   exposure-aware allocation (e.g. rotating twins per day). Whether that's wanted is a product question for lead
   generation.
+- **Variety:** in 89% of panels all 4 cards have the page's exact description, and only 15% of cards are in the
+  page's state. That's "most similar", but for lead generation a panel might be more useful with some spread (e.g.
+  at most 2 exact twins), or with same-state companies first. Product question; I'd decide it with click-through
+  data.
 - **Location:** rerank by `state` or distance as a separate signal, rather than letting the city in the text decide.
 - **Operations:** a tool to replay quarantined events after a fix; a real migration tool for schema changes.
 - **Deployment:** container images for the consumer and the API. Today they run with `uv`.

@@ -86,14 +86,16 @@ def score(vecs: np.ndarray, labs: list[dict]) -> dict[str, float]:
             i for i, j in enumerate(ranked) if labs[j]["concept"] == lq["concept"] and labs[j]["lang"] != lq["lang"]
         ]
         if other_lang:
-            xlang.append(other_lang[0] < 5)
+            # Does the language barrier let a wrong business outrank the right one? ("In the top 5" was misleading:
+            # same-language variants from other cities are also correct and often fill the top 5.)
+            xlang.append(all(labs[j]["concept"] == lq["concept"] for j in ranked[: other_lang[0]]))
         if lq["city"]:
             leak.append(
                 sum(labs[j]["city"] == lq["city"] and labs[j]["concept"] != lq["concept"] for j in ranked[:5]) / 5
             )
     return {
         "R-precision": _mean(rprec),
-        "xlang_hit@5": _mean(xlang),
+        "xlang_no_wrong": _mean(xlang),
         "city_leak@5": _mean(leak),
         "ndcg@10": _mean(ndcg),
     }
@@ -142,8 +144,8 @@ def main() -> int:
         )
         return 0 if ok else 1
 
-    keys = ["R-precision", "xlang_hit@5", "city_leak@5", "ndcg@10", "embed_s"]
-    print(f"{'model':<62}{'text':<15}" + "".join(f"{k:>14}" for k in keys))
+    keys = ["R-precision", "xlang_no_wrong", "city_leak@5", "ndcg@10", "embed_s"]
+    print(f"{'model':<62}{'text':<15}" + "".join(f"{k:>16}" for k in keys))
     panels = {}
     for name in args.models:
         embed = embedder(name)
@@ -152,7 +154,7 @@ def main() -> int:
             t0 = time.perf_counter()
             vecs = normalise(embed(inp))
             r = score(vecs, labs) | {"embed_s": time.perf_counter() - t0}
-            print(f"{name:<62}{variant:<15}" + "".join(f"{r[k]:>14.3f}" for k in keys))
+            print(f"{name:<62}{variant:<15}" + "".join(f"{r[k]:>16.3f}" for k in keys))
         panels[name] = mock_panel(embed, state)
 
     print(f"\nTop 4 for {MOCK_COMPANY} ({state[MOCK_COMPANY].description!r}), raw text:")
