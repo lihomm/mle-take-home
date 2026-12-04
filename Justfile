@@ -2,7 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 default: setup
 
-# Install the producer's dependencies.
+# Install all dependencies (consumer, API, producer, tests).
 setup:
     uv sync --locked
 
@@ -31,8 +31,8 @@ test *args:
     uv run pytest {{args}}
 
 # Run only the tests that need no services.
-test-unit:
-    uv run pytest tests/unit
+test-unit *args:
+    uv run pytest tests/unit {{args}}
 
 # Serve the similar-companies API on http://localhost:8000 (docs at /docs).
 serve *args:

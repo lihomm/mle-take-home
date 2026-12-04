@@ -22,6 +22,10 @@ The first `just consume` downloads the embedding model (~240 MB, once) into `.ca
 run `just consume` without `--drain` (Ctrl-C to stop). The consumer and the API can start in any order, and you can
 publish while the consumer is running.
 
+If something else already listens on port 8000 (e.g. another project's container on `0.0.0.0:8000`), uvicorn can still
+bind `127.0.0.1:8000` without an error and requests get split between the two. Use another port:
+`just serve --port 8001`.
+
 ```bash
 curl -s localhost:8000/companies/SYN-001550/similar | jq
 ```
@@ -43,8 +47,8 @@ curl -s localhost:8000/companies/SYN-001550/similar | jq
 ### API
 
 `GET /companies/{registrationNumber}/similar?limit=4`: the company plus its most similar listed companies, most
-similar first (ties between identical descriptions are spread by a per-page hash, so the panel is stable). `limit` is 1–20, default 4. The ID is normalised the same way as
-the feed (`syn-001550` works).
+similar first. Ties between identical descriptions are spread by a per-page hash, so a panel is stable between loads.
+`limit` is 1–20, default 4. The ID is normalised the same way as the feed (`syn-001550` works).
 
 | Status | When | Body |
 |---|---|---|
@@ -52,6 +56,7 @@ the feed (`syn-001550` works).
 | 404 | No such company | `{"error": "company_not_found", "message": …}` |
 | 422 | Malformed ID or `limit` | `{"error": "invalid_registration_number" \| "invalid_request", …}` |
 | 503 | Database unavailable or slow (>2 s for a connection, >1 s per query) | `{"error": "service_unavailable", …}` |
+| 500 | Anything unexpected (logged) | `{"error": "internal_error", …}` |
 
 `GET /health` returns 200 when the database is reachable, else 503.
 
@@ -60,17 +65,18 @@ the feed (`syn-001550` works).
 ```bash
 just test-unit            # parser, embedding and consumer failure handling; no services needed
 just test                 # everything; integration tests need `just up` but use their own database and queue
-just eval                 # compare embedding models against the feed's ground truth (DESIGN.md §6)
-just eval --check         # regression gate: fails if the chosen model's R-precision drops below 0.90
+just eval                 # compare embedding models against the feed's ground truth, with 95% CIs (DESIGN.md §6)
+just eval --check         # regression gate: fails if the production model's R-precision drops below 0.90
 just lint                 # ruff (lint + format) and pyrefly (types)
 ```
 
 Benchmarks (need `just up`, a loaded database, and for latency a running `just serve`):
 
 ```bash
-uv run python -m eval.latency    # p50/p95/p99 of the API at concurrency 1 and 10
-uv run python -m eval.scale      # exact search vs HNSW at 20k and 200k rows (scratch database)
-uv run python -m eval.oracle     # expected final state of the feed, as the reference for the replay tests
+uv run python -m eval.latency          # p50/p95/p99 of the API at concurrency 1 and 10 (--url for another port)
+uv run python -m eval.scale            # exact search vs HNSW at 20k and 200k rows (scratch database)
+uv run python -m eval.experiments --db # error analysis, options tested, panels and coverage (DESIGN.md §3.5, §6)
+uv run python -m eval.oracle           # expected final state of the feed, as the reference for the replay tests
 ```
 
 ## Layout
@@ -88,6 +94,7 @@ eval/
   concepts.py    ground truth: each description → one of 43 business activities
   oracle.py      reference model of the final state (sort by source time, then fold)
   bakeoff.py     embedding model comparison
+  experiments.py the other measurements behind DESIGN.md §3.5, §6 and §7
   latency.py     API latency against a running server
   scale.py       exact vs HNSW at 10x / 100x
 tests/

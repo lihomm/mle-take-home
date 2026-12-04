@@ -1,7 +1,9 @@
 """Exact search vs HNSW at 10x and 100x the feed (DESIGN.md §8), in a scratch database.
 
 Synthetic rows are copies of the real company vectors with small Gaussian noise, so the neighbourhood structure
-(many near-duplicate businesses) is like the real data. Recall is measured against exact search.
+(many near-duplicate businesses) is like the real data. Recall is measured against exact search, by id and by distance.
+Caveat: ~200 distinct vectors copied up to 1,000 times each make dense balls of near-equidistant points, which is
+harder for HNSW than real, more varied text; treat the recall here as a pessimistic estimate.
 
     uv run python -m eval.scale [--sizes 20000 200000] [--queries 100]
 """
@@ -38,19 +40,25 @@ def build(conn, base: np.ndarray, size: int, rng) -> None:
 
 
 # Index-friendly shape: the query vector comes from a scalar subquery (evaluated once, so the planner treats it as a
-# constant) and ORDER BY is the distance alone. The service's query (a self-join, plus a registration-number tie-break)
-# can never use HNSW: both the join and the second sort key force a full scan. See DESIGN.md §8.
+# constant) and ORDER BY is the distance alone. The service's query (a self-join, plus the hashed tie-break) can never
+# use HNSW: both the join and the second sort key force a full scan. See DESIGN.md §8.
 KNN_SQL = """
-SELECT id FROM items WHERE id <> %(q)s
+SELECT id, embedding <=> (SELECT embedding FROM items WHERE id = %(q)s) AS distance FROM items WHERE id <> %(q)s
 ORDER BY embedding <=> (SELECT embedding FROM items WHERE id = %(q)s)
 LIMIT %(k)s
 """
+# The service's shape (similar/db.py SIMILAR_SQL), for its exact-search cost at each size.
+SERVICE_SQL = """
+SELECT c.id FROM items t JOIN items c ON c.id <> t.id WHERE t.id = %(q)s
+ORDER BY c.embedding <=> t.embedding, hashtextextended(c.id::text, hashtext(t.id::text))
+LIMIT 4
+"""
 
 
-def top_k(conn, qid: int) -> tuple[list[int], float]:
+def top_k(conn, qid: int) -> tuple[list[tuple[int, float]], float]:
     t0 = time.perf_counter()
     rows = conn.execute(KNN_SQL, {"q": qid, "k": K}).fetchall()
-    return [r[0] for r in rows], (time.perf_counter() - t0) * 1000
+    return [(r[0], r[1]) for r in rows], (time.perf_counter() - t0) * 1000
 
 
 def uses_index(conn) -> bool:
@@ -94,6 +102,12 @@ def main() -> None:
             qids = [int(x) for x in rng.integers(0, size, args.queries)]
             exact, exact_ms = run_queries(conn, qids)
             print(f"\n{size:,} rows   exact            {summary(exact_ms)}   recall@{K} 1.000")
+            service_ms = []
+            for q in qids:
+                t0 = time.perf_counter()
+                conn.execute(SERVICE_SQL, {"q": q}).fetchall()
+                service_ms.append((time.perf_counter() - t0) * 1000)
+            print(f"             exact, service's query shape   {summary(service_ms)}")
             t0 = time.perf_counter()
             # Docker's default /dev/shm (64 MB) is too small for a parallel build; build single-threaded here.
             conn.execute("SET max_parallel_maintenance_workers = 0")
@@ -105,9 +119,14 @@ def main() -> None:
                 conn.execute(sql.SQL("SET hnsw.ef_search = {}").format(sql.Literal(ef)))
                 conn.execute("SET hnsw.iterative_scan = relaxed_order")
                 approx, approx_ms = run_queries(conn, qids)
-                # Recall by distance, not id: near-duplicates tie, and any tied neighbour is an equally good answer.
-                recall = statistics.mean(len(set(approx[q]) & set(exact[q])) / K for q in qids)
-                print(f"             HNSW ef_search={ef:<4} {summary(approx_ms)}   recall@{K} {recall:.3f} (by id)")
+                by_id = statistics.mean(len({i for i, _ in approx[q]} & {i for i, _ in exact[q]}) / K for q in qids)
+                # By distance: near-duplicates are nearly equidistant, and any neighbour at least as close as the
+                # exact k-th one is an equally good answer.
+                by_dist = statistics.mean(sum(d <= exact[q][-1][1] + 1e-6 for _, d in approx[q]) / K for q in qids)
+                print(
+                    f"             HNSW ef_search={ef:<4} {summary(approx_ms)}   "
+                    f"recall@{K} {by_id:.3f} by id, {by_dist:.3f} by distance"
+                )
         conn.execute("DROP TABLE IF EXISTS items")
 
 

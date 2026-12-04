@@ -40,4 +40,4 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM"]
 per-file-ignores = { "tests/**" = ["E501"], "eval/concepts.py" = ["E501"] }  # verbatim feed lines and labels
 
 [tool.pyrefly]
-project-includes = ["similar", "eval"]  # tests rely on knowing which event type a line parses to
+project-includes = ["similar", "eval"]  # tests narrow parse() results by assertion, which a checker cannot follow

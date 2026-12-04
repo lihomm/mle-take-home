@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS companies (
                         ) STORED
 );
 
--- One embedding per distinct text and model: 169 texts cover ~2,000 companies.
+-- One embedding per distinct text and model: about 200 texts cover the feed's 2,000 companies.
 CREATE TABLE IF NOT EXISTS embeddings (
     model     text NOT NULL,
     text_hash text NOT NULL,

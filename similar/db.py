@@ -185,7 +185,7 @@ async def fetch_company(conn: AsyncConnection[DictRow], registration_number: str
 # panel slots go to identical-text twins. Breaking ties by registration number alone would hand every slot to the same
 # lowest-numbered twins and leave two thirds of companies in no panel at all. Hashing (page, candidate) spreads them
 # out, and stays fixed for a given page, so a panel doesn't reshuffle between loads. (Postgres's built-in hash: md5
-# measured the same spread at 10x the cost.)
+# gave the same spread but doubled the query time.)
 SIMILAR_SQL = """
 SELECT c.registration_number, c.company_name, c.industry, c.state,
        1 - (c.embedding <=> t.embedding) AS similarity
