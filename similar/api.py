@@ -67,16 +67,19 @@ def error(status: int, code: str, message: str) -> JSONResponse:
 
 
 def create_app(database_url: str = config.DATABASE_URL) -> FastAPI:
+    schema_ready = False
+
     async def configure(conn: psycopg.AsyncConnection[DictRow]) -> None:
+        # Create the schema if the consumer hasn't yet, on the first connection that succeeds: the API starts (and
+        # serves 503) while Postgres is down, and must still find the tables once it is back.
+        nonlocal schema_ready
+        if not schema_ready:
+            await db.apply_schema(conn)
+            schema_ready = True
         await register_vector_async(conn)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        try:  # create the schema if the consumer hasn't yet; don't refuse to start if Postgres is down
-            async with await psycopg.AsyncConnection.connect(database_url, autocommit=True, connect_timeout=3) as conn:
-                await db.apply_schema(conn)
-        except psycopg.OperationalError as e:
-            log.warning("Postgres unavailable at startup (%s); serving 503 until it is back", e.__class__.__name__)
         pool = AsyncConnectionPool(
             database_url,
             min_size=1,

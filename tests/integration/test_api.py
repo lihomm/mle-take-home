@@ -70,7 +70,7 @@ def test_ordering_is_most_similar_first(client):
     assert "SYN-001550" not in {s["registrationNumber"] for s in similar}
 
 
-def test_every_company_gets_shown_somewhere(client):
+def test_at_most_2pct_of_companies_missing_from_every_default_panel(client):
     """The brief: a company in the feed should appear in other companies' recommendations. Most panel slots are ties
     between identical descriptions; a fixed tie-break (e.g. by registration number) gave the same few twins every slot
     and left 1,314 of 1,992 companies in no panel at all (DESIGN.md §3.5)."""

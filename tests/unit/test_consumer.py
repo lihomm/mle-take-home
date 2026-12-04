@@ -2,6 +2,7 @@
 
 import psycopg
 import pytest
+from aio_pika.exceptions import ChannelInvalidStateError
 
 from similar import consumer as consumer_module
 from similar.consumer import Consumer
@@ -97,6 +98,34 @@ async def test_parser_bug_is_requeued_once_not_raised(make_consumer, monkeypatch
     await make_consumer(store).handle(again)
     assert first.settled == ["nack(requeue=True)"]
     assert again.settled == ["ack"] and store.rejected == ["processing_error"]
+
+
+async def test_lost_channel_at_ack_does_not_stop_the_consumer(make_consumer):
+    """The write committed but the channel closed before the ack. RabbitMQ will redeliver (a no-op, since writes are
+    idempotent); handle() must not raise, or the consume loop would stop."""
+
+    class ClosedChannelMessage(FakeMessage):
+        async def ack(self):
+            raise ChannelInvalidStateError("channel closed")
+
+    store = FakeStore()
+    await make_consumer(store).handle(ClosedChannelMessage(VALID))
+    assert len(store.applied) == 1
+
+
+async def test_model_that_cannot_load_stops_the_consumer_before_it_takes_messages(monkeypatch):
+    """A failed model download must not turn every valid company into a quarantined processing_error."""
+
+    class BrokenEmbedder:
+        def embed(self, texts):
+            raise RuntimeError("model download failed")
+
+    async def must_not_connect(*args, **kwargs):
+        raise AssertionError("connected to RabbitMQ before the model loaded")
+
+    monkeypatch.setattr(consumer_module.aio_pika, "connect_robust", must_not_connect)
+    with pytest.raises(RuntimeError, match="model download failed"):
+        await consumer_module.run(embedder=BrokenEmbedder())  # pyrefly: ignore[bad-argument-type]
 
 
 async def test_unexpected_error_on_redelivery_is_quarantined(make_consumer):

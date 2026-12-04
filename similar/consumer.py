@@ -102,10 +102,11 @@ class Consumer:
 async def settle(ack_or_nack) -> None:
     """Ack or nack, tolerating a lost RabbitMQ channel.
 
-    The broker redelivers unacked messages, and writes are idempotent, so losing a settle is safe."""
+    The broker redelivers unacked messages, and writes are idempotent, so losing a settle is safe. aio-pika raises
+    ChannelInvalidStateError (a RuntimeError, not an AMQPError) when the delivery's channel has already closed."""
     try:
         await ack_or_nack
-    except aio_pika.exceptions.AMQPError as e:
+    except (aio_pika.exceptions.AMQPError, aio_pika.exceptions.ChannelInvalidStateError) as e:
         log.warning("could not settle message (%s); it will be redelivered", e.__class__.__name__)
 
 
@@ -118,6 +119,9 @@ async def run(
     embedder: Embedder | None = None,
 ) -> Counter:
     consumer = Consumer(database_url, embedder or Embedder())
+    # Load the model before taking any message. If it can't load (e.g. the download fails), exit now with the queue
+    # untouched, rather than fail each message and quarantine valid companies.
+    await asyncio.to_thread(consumer.embedder.embed, ["warm-up"])
     connection = await aio_pika.connect_robust(rabbitmq_url)
     started = time.perf_counter()
     async with connection:
