@@ -19,8 +19,8 @@ the outage drill by hand (§5), everything else with the scripts in `eval/`.
   end to end. Exact search stays fast at 10x, so no index yet. At 100x, HNSW is needed, and so is a different query
   shape: the current one can't use the index (§8).
 - Most panel slots are ties between companies with identical descriptions. A per-page hashed tie-break spreads them,
-  so 1,966 of 1,992 listed companies appear in at least one panel, against 678 with a tie-break by registration
-  number (§3.5).
+  so 1,966 of 1,992 listed companies appear in at least one 4-card panel, against 678 with a tie-break by
+  registration number; at the API's maximum of 20 cards, all 1,992 do (§3.5).
 - Where to find the brief's items: assumptions §4 · testing §5 · deep dive on recommendation quality §6 ·
   10x §8 · what's left and monitoring §9 · AI use §10.
 
@@ -100,8 +100,12 @@ an ORM would hide them), pgvector, fastembed (ONNX on CPU), FastAPI. The module 
   requeued once, then quarantined as `processing_error` on redelivery, so a poison message can neither loop forever
   nor crash the consumer. Caveat: RabbitMQ marks *every* unacked message as redelivered after a consumer restart, so
   up to 32 prefetched messages could skip their one retry. Acceptable: they are kept in quarantine, not lost.
-- **A lost RabbitMQ channel** while acking is logged and tolerated: the broker redelivers anything unacked, and
-  writes are idempotent.
+- **A lost RabbitMQ connection or channel** while acking is logged and tolerated: the broker redelivers anything
+  unacked, and writes are idempotent. Drilled by force-closing the connection mid-feed: 28 acks failed, the consumer
+  reconnected and finished with the same final state. A bad message redelivered this way is recorded twice in
+  `rejected_events`; `message_id` identifies the repeats.
+- **The model is loaded before the consumer takes any message.** If it can't load (a failed download), the process
+  exits with the queue untouched, instead of quarantining valid companies one by one.
 - The queue is declared exactly as the registry team does: `durable=True`, no arguments. A dead-letter exchange would
   need `x-dead-letter-*` arguments, which RabbitMQ refuses (`PRECONDITION_FAILED`) on a queue we don't own. That is
   why quarantine lives in Postgres.
@@ -116,9 +120,11 @@ an ORM would hide them), pgvector, fastembed (ONNX on CPU), FastAPI. The module 
 - `rejected_events`: id, `message_id`, reason, detail, raw body, `received_at`.
 - No vector index: exact search is fast enough up to 10x (§7–8).
 
-Both the consumer and the API apply the schema on startup (`CREATE … IF NOT EXISTS`), under a Postgres advisory
-lock: two sessions running `CREATE … IF NOT EXISTS` at the same moment can still collide, which would happen if both
-start together on an empty database. A migration tool would be needed once the schema has to change under live data.
+The consumer applies the schema when it connects, and the API on its first successful connection, so an API
+started while Postgres is down still finds the tables once it is back (`CREATE … IF NOT EXISTS`). Both take a
+Postgres advisory lock first: two sessions running `CREATE … IF NOT EXISTS` at the same moment can still collide,
+which would happen if both start together on an empty database. A migration tool would be needed once the schema
+has to change under live data.
 
 ### 3.4 Embeddings (`similar/embedding.py`)
 
@@ -151,7 +157,7 @@ uppercase), and `limit` is 1–20 with a default of 4 (the panel). Response and 
   company 42 → 13. Match quality is unchanged, because only the order among equal distances moves. `md5` gave the
   same spread but doubled the query time (1.2 → 2.4 ms); the built-in hash adds 0.1 ms. The remaining 26 are 6
   companies with a description nobody else shares and 20 in groups of up to 43 identical companies competing for 4
-  slots.
+  slots. With `limit=20`, every listed company appears in some panel.
 - **Response:** the company itself (for the page header) plus, for each card, what the mock draws: name, industry,
   state and registration number for the link. `similarity` is cosine similarity, a ranking signal, not a probability.
 - **Failing fast:** the panel renders with the company page, so a slow database must not hang the page. Waiting for
@@ -178,7 +184,7 @@ Where the brief is silent I made a call. Each one is cheap to reverse, and the "
 
 ## 5. Testing
 
-`just test` runs **111 tests** (about 70 s). `just test-unit` runs the 61 that need no services. Integration tests use
+`just test` runs **113 tests** (about 70 s). `just test-unit` runs the 63 that need no services. Integration tests use
 their own database and queue (`companies_test`, `company-events-test`), so they never touch the demo data.
 
 - **Parser** (`tests/unit/test_events.py`): one case per row of §1, mostly real lines copied from the feed, hostile
@@ -195,11 +201,13 @@ their own database and queue (`companies_test`, `company-events-test`), so they 
   real RabbitMQ queue, consumed, and compared with the reference model. Also checks that the broker queue is empty
   afterwards, each message was counted once, and every bad copy was recorded.
 - **Failure handling** (`tests/unit/test_consumer.py`): Postgres down means retry without acking; a bad message is
-  quarantined and acked; an unexpected error, including a parser crash, is requeued once, then quarantined.
+  quarantined and acked; an unexpected error, including a parser crash, is requeued once, then quarantined; a
+  channel that closed before the ack doesn't stop the consumer; a model that can't load stops it before it takes a
+  message.
 - **API contract** (`tests/integration/test_api.py`): the README company's panel, ordering, coverage (at most 2% of
-  listed companies missing from every panel; it fails with the old tie-break), no struck-off company in any panel, ID
-  normalisation, the fallback companies, clicking through 25 cards, every error code including 500, and 503 when the
-  database is unreachable.
+  listed companies missing from every 4-card panel; it fails with the old tie-break), no struck-off company in any
+  panel, ID normalisation, the fallback companies, clicking through 25 cards, every error code including 500, and
+  503 when the database is unreachable.
 - **Mutation checks:** I removed or weakened each guard by hand and confirmed a test catches it: the newer-only
   guard, the strike-off guard, the tie rules, undated-as-`now()`, the struck-off filter, self-exclusion, the
   tie-break, and the consumer's parser backstop. This found:
@@ -210,7 +218,11 @@ their own database and queue (`companies_test`, `company-events-test`), so they 
 - **A final review** (adversarial inputs, then the code against this document) found two real gaps, both now fixed
   and tested: messages that crashed the parser instead of being rejected (a crash the consumer would repeat on every
   redelivery), and far-future timestamps (A9). Plus smaller ones: plain-text 500s, the reference model resolving a
-  same-time strike-off and upsert by arrival order, and the schema race in §3.3.
+  same-time strike-off and upsert by arrival order, and the schema race in §3.3. A second, independent review found
+  two more failure paths, also fixed and tested: a closed channel at ack time stopped the consume loop (aio-pika
+  raises a `RuntimeError` there, not an AMQP error), and a model that failed to download quarantined valid
+  companies. The replay tests hadn't caught the first because they publish redeliveries as fresh messages; the
+  broker drill in §3.2 now covers it.
 - **Outage drill** (by hand): consumer running, feed published, `docker compose stop postgres` partway through, then
   started again. The consumer backed off (0.5 s → 8 s), reconnected and finished: 2,000/2,000 companies identical to
   the reference model, 30 rejected, nothing lost. Stopping Postgres under a running API gives 503 in 0.01 s (`/health`)
@@ -268,9 +280,9 @@ models, which the old one hid (77% vs 79% became 88% vs 99%).
 **The brief's example panel reproduces with `bge-small-en`, up to ties.** On SYN-001550 ("…cafes and coffee shops in
 the Klang Valley") it gives the same four texts as the mock: SYN-000539 first, the two Malay café translations tied at
 0.834, then the Malay *parcel delivery across the Klang Valley* text at 0.830 (SYN-000700; the mock's Logistics card
-is another company with that same text). `bge-small-en` got 768 benchmark results wrong, 94% of them from a
-different industry pulled in by a shared city ("kindergarten in Ipoh" next to "cafes in Ipoh"): it groups by city
-and language, not by business. With MiniLM, the panel is the three Klang Valley cafés (English and Malay) and then a
+is another company with that same text). `bge-small-en` got 768 benchmark results wrong: 94% are from a different
+industry, and 68% share the query's city ("kindergarten in Ipoh" next to "cafes in Ipoh"). It groups by city and
+language, not by business. With MiniLM, the panel is the three Klang Valley cafés (English and Malay) and then a
 café in Kuantan. `tests/unit/test_embedding.py` pins this.
 
 **Newer, larger models don't help.** EmbeddingGemma, Qwen3-Embedding and multilingual-e5 are 3–10× larger and rank
@@ -290,8 +302,9 @@ parcel delivery (48 from Malay queries, 35 English). Its intruders are phone sho
 
 **What users see is already right on this feed.** On the real 4-card panels, all 1,953 companies with a description
 get 4 cards of the same activity, and 99% have an identical-text twin first. So nothing in this section would
-visibly improve a panel here, except for the 39 companies with no description: 82% of their cards are in the same
-industry. The benchmark stands in for production, where descriptions are free text and rarely identical.
+visibly improve a panel here, except for the 39 companies with no description: of their 156 cards, 107 are in the
+same industry, 24 in a different one, and 25 can't be judged because one side has no industry (82% of those that
+can). The benchmark stands in for production, where descriptions are free text and rarely identical.
 
 **Options tested but not adopted** (benchmark: R-precision / cross-language, MiniLM 0.936 / 88%):
 
@@ -342,10 +355,11 @@ exact search with an HNSW index (m=16, ef_construction=64), measuring recall@10 
 
 | Rows | Exact p50 / p95 | Exact, service's query shape p50 | HNSW p50 / p95 | HNSW recall@10 | HNSW build |
 |---|---|---|---|---|---|
-| 20k (10x) | 5.2 / 7.0 ms | 7.1 ms | 0.6 / 0.8 ms | 0.998 | 3.6 s |
+| 20k (10x) | 5.2 / 7.0 ms | 7.1 ms | 0.6 / 0.8 ms | 0.998 (0.94–0.998 across runs) | 3.6 s |
 | 200k (100x) | 31 / 34 ms | 96 ms | 2.0 / 5.2 ms (ef_search=40) – 2.8 / 4.0 ms (100) | 0.88 – 0.91 | 71 s |
 
-Recall is the same by id and by distance (no near-ties at the cut-off), and varies by a few points between runs.
+One run each, except where noted. Recall is the same by id and by distance (no near-ties at the cut-off), and the
+HNSW build is not deterministic, so it varies between runs.
 
 - **At 10x I would not add an index.** The service's own query takes about 7 ms, fine for the panel, and exact search
   keeps the results exact and in a fixed order. At 100x it takes about 96 ms: the self-join and the hashed tie-break
@@ -370,8 +384,9 @@ Recall is the same by id and by distance (no near-ties at the cut-off), and vari
 - The text-hash cache means a repeated description costs nothing: 213 model calls for 2,518 events. At 10x, embed
   new texts in batches instead of one at a time.
 
-**Read path.** Several uvicorn workers; a connection pool sized to them; panels cached per company, invalidated when
-that company or one of its neighbours changes.
+**Read path.** Several uvicorn workers and a connection pool sized to them. No panel cache: the query is fast
+enough, and a cache is hard to invalidate correctly, because a new or changed company can enter any page's top 4
+without that page or its current neighbours changing. If one is ever needed, a short TTL is the honest option.
 
 **Re-embedding on a model change:** a backfill job keyed by `(model, text_hash)`; switch over once it is complete.
 
@@ -380,8 +395,11 @@ that company or one of its neighbours changes.
 - **Truly concurrent consumers:** add a test with several consumers on one queue. The guard is designed and tested
   for it, but only one consumer at a time has been run.
 - **The two-stage HNSW query (§8):** needed only past roughly 100k companies.
-- **Fallback quality:** 82% of the cards for the 39 companies with no description are in the same industry (§6); the
-  4 with neither description nor industry get name-only matches.
+- **Fallback quality:** 82% of the judgeable cards for the 39 companies with no description are in the same
+  industry (§6); the 4 with neither description nor industry get name-only matches.
+- **One snapshot per response:** the page header and the panel are two reads, so an update landing between them can
+  pair an old description with neighbours for the new one. Rare and self-correcting; one repeatable-read transaction
+  would close it.
 - **Exposure and variety:** 26 listed companies still appear in no panel (§3.5); in 89% of panels all 4 cards have
   the page's exact description, and only 15% of cards are in the page's state. Rotating twins, capping exact twins
   per panel or putting same-state companies first are product questions for lead generation, best settled with
@@ -434,6 +452,10 @@ events.
   review in §5.
 - **Independent review agents** (Claude): a separate code, ML and documentation review before submitting, which found
   the parser crashes, A9, and several stale or overstated numbers in this document, all fixed.
+
+**OpenAI Codex**, for a second independent review of the finished repository. It found the two consumer failure
+paths in §5 and the API's schema setup when Postgres is down, and corrected three figures in §6 and §8. I reproduced
+each finding before fixing it.
 
 **ChatGPT**, used for early architecture brainstorming:
 - Adopted: the newer-only conditional upsert, ack after commit, the split between permanent and temporary failures,
