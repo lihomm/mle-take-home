@@ -41,7 +41,9 @@ def fold(lines: list[str]) -> tuple[dict[str, Company], list[tuple[int, str]]]:
         except InvalidEvent as e:
             rejected.append((i, e.reason))
 
-    events.sort(key=lambda ie: (ie[1].updated_at or NEG_INF, ie[0]))  # source time, then arrival
+    # Source time, then upserts before strike-offs at the same time (so a tie goes to the strike-off whatever the
+    # arrival order, as in the database's is_listed rule), then arrival.
+    events.sort(key=lambda ie: (ie[1].updated_at or NEG_INF, isinstance(ie[1], StruckOff), ie[0]))
     state: dict[str, Company] = {}
     for _, ev in events:
         current = state.get(ev.registration_number)

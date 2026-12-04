@@ -102,12 +102,21 @@ def test_struck_off_company_page_shows_active_peers(client):
 
 
 def test_struck_off_companies_never_appear_in_panels(client):
-    # The peers of each struck-off company are the panels most likely to include it.
-    for reg in STRUCK_OFF:
-        peers = client.get(f"/companies/{reg}/similar?limit=20").json()["similar"]
-        for peer in peers[:3]:
-            panel = client.get(f"/companies/{peer['registrationNumber']}/similar?limit=20").json()["similar"]
-            assert not STRUCK_OFF & {s["registrationNumber"] for s in panel}
+    with psycopg.connect(API_DATABASE_URL) as conn:
+        pages = [r[0] for r in conn.execute("SELECT registration_number FROM companies WHERE company_name IS NOT NULL")]
+        for reg in pages:
+            rows = conn.execute(db.SIMILAR_SQL, {"registration_number": reg, "limit": 20}).fetchall()
+            assert not STRUCK_OFF & {r[0] for r in rows}
+
+
+def test_unexpected_error_keeps_the_error_shape(client, monkeypatch):
+    async def broken(*_):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(db, "fetch_company", broken)
+    with TestClient(create_app(API_DATABASE_URL), raise_server_exceptions=False) as c:
+        r = c.get("/companies/SYN-001550/similar")
+    assert r.status_code == 500 and r.json()["error"] == "internal_error"
 
 
 def test_company_without_description_is_still_served(client):

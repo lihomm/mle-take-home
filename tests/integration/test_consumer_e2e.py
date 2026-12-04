@@ -34,6 +34,14 @@ async def publish(lines: list[str]) -> None:
             )
 
 
+async def messages_ready(queue_name: str) -> int:
+    connection = await aio_pika.connect_robust(config.RABBITMQ_URL)
+    async with connection:
+        channel = await connection.channel()
+        queue = await channel.declare_queue(queue_name, passive=True)
+        return queue.declaration_result.message_count or 0
+
+
 def is_valid(line: str) -> bool:
     try:
         parse(line)
@@ -59,7 +67,8 @@ async def test_shuffled_feed_with_redeliveries_ends_in_reference_state(conn, emb
     }
     assert actual == {reg: (c.company_name, c.nature_of_business, c.status == "active") for reg, c in expected.items()}
 
-    # Every message was settled exactly once, and every bad one (including redelivered copies) is on record.
+    # Nothing left unacked on the broker, every message counted once, every bad copy on record.
+    assert await messages_ready(QUEUE) == 0
     invalid = sum(not is_valid(line) for line in lines)
     assert stats["applied"] + stats["stale"] == len(lines) - invalid
     assert sum(n for key, n in stats.items() if key.startswith("rejected:")) == invalid

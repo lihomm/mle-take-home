@@ -1,7 +1,7 @@
 """Parser tests. Most inputs are real lines copied from data/feed.jsonl, one per data-quality issue in DESIGN.md §1."""
 
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -96,6 +96,32 @@ def test_bad_timestamp_is_rejected(raw):
     assert e.value.reason == "bad_timestamp"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "0001-01-01T00:00:00",  # no offset = MYT, so converting to UTC falls off the start of the calendar
+        "9999-12-31T23:00:00-08:00",  # ... or off the end
+        10**20,  # epoch milliseconds far beyond year 9999
+    ],
+)
+def test_out_of_range_timestamp_is_rejected_not_crashed(raw):
+    with pytest.raises(InvalidEvent) as e:
+        parse_timestamp(raw)
+    assert e.value.reason == "bad_timestamp"
+
+
+def test_far_future_timestamp_is_rejected():
+    """DESIGN.md A9: a 2999 timestamp would otherwise win every comparison and freeze the company."""
+    with pytest.raises(InvalidEvent) as e:
+        parse_timestamp("2999-01-01T00:00:00Z")
+    assert e.value.reason == "bad_timestamp"
+
+
+def test_small_clock_skew_is_tolerated():
+    soon = datetime.now(UTC) + timedelta(hours=1)
+    assert parse_timestamp(soon.isoformat()) == soon
+
+
 def test_missing_timestamp_is_none():
     assert parse_timestamp(None) is None
 
@@ -143,6 +169,8 @@ def test_struck_off_without_time_is_rejected():
             "missing_company_name",
         ),
         (b"\xff\xfe", "invalid_json"),
+        (b"[" * 100_000, "invalid_json"),  # nesting deep enough to blow Python's recursion limit
+        (b'{"updatedAt": ' + b"9" * 5000 + b"}", "invalid_json"),  # over Python's integer-digit limit
     ],
 )
 def test_invalid_messages_are_rejected_with_a_reason(line, reason):

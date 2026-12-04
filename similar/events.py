@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta, timezone
 
 MYT = timezone(timedelta(hours=8))  # DESIGN.md A1: timestamps without an offset are Malaysia time
 REGISTRATION_RE = re.compile(r"^SYN-\d{6}$")
+# DESIGN.md A9: newer-wins means one far-future timestamp would freeze a company for good, so reject those.
+MAX_CLOCK_SKEW = timedelta(days=1)
 
 STATES = [
     "Johor",
@@ -61,7 +63,7 @@ Event = Upsert | StruckOff
 def parse(body: bytes | str) -> Event:
     try:
         raw = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+    except (ValueError, RecursionError) as e:  # bad JSON or encoding, an over-long integer, absurdly deep nesting
         raise InvalidEvent("invalid_json", str(e)) from None
     if not isinstance(raw, dict):
         raise InvalidEvent("not_an_object", type(raw).__name__)
@@ -106,25 +108,26 @@ def parse_registration_number(value) -> str:
 def parse_timestamp(value) -> datetime | None:
     """ISO 8601 (with offset, `Z`, or none = MYT) or epoch milliseconds (DESIGN.md A2).
 
-    Returns UTC, or None if absent."""
+    Returns UTC, or None if absent. Rejects times more than MAX_CLOCK_SKEW in the future (A9)."""
     if value is None:
         return None
     if isinstance(value, bool):  # bool is a subclass of int
         raise InvalidEvent("bad_timestamp", repr(value))
-    if isinstance(value, int):
-        try:
-            return datetime.fromtimestamp(value / 1000, UTC)
-        except (OverflowError, OSError, ValueError):
-            raise InvalidEvent("bad_timestamp", repr(value)) from None
-    if isinstance(value, str):
-        try:
+    try:
+        if isinstance(value, int):
+            ts = datetime.fromtimestamp(value / 1000, UTC)
+        elif isinstance(value, str):
             ts = datetime.fromisoformat(value.strip())
-        except ValueError:
-            raise InvalidEvent("bad_timestamp", repr(value)) from None
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=MYT)
-        return ts.astimezone(UTC)
-    raise InvalidEvent("bad_timestamp", repr(value))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=MYT)
+            ts = ts.astimezone(UTC)  # can overflow at the edges of the calendar, e.g. year 1 or 9999
+        else:
+            raise InvalidEvent("bad_timestamp", repr(value))
+    except (ValueError, OverflowError, OSError):
+        raise InvalidEvent("bad_timestamp", repr(value)) from None
+    if ts > datetime.now(UTC) + MAX_CLOCK_SKEW:
+        raise InvalidEvent("bad_timestamp", f"{value!r} is in the future")
+    return ts
 
 
 def clean_text(value) -> str | None:

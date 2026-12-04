@@ -83,6 +83,22 @@ async def test_unexpected_error_is_requeued_once(make_consumer):
     assert msg.settled == ["nack(requeue=True)"] and store.rejected == []
 
 
+async def test_parser_bug_is_requeued_once_not_raised(make_consumer, monkeypatch):
+    """An exception the parser didn't anticipate must not escape handle(): that would kill the consumer, and the
+    redelivered message would kill it again on every restart."""
+
+    def broken_parse(_):
+        raise RecursionError("unforeseen input")
+
+    monkeypatch.setattr(consumer_module, "parse", broken_parse)
+    store = FakeStore()
+    first, again = FakeMessage(VALID), FakeMessage(VALID, redelivered=True)
+    await make_consumer(store).handle(first)
+    await make_consumer(store).handle(again)
+    assert first.settled == ["nack(requeue=True)"]
+    assert again.settled == ["ack"] and store.rejected == ["processing_error"]
+
+
 async def test_unexpected_error_on_redelivery_is_quarantined(make_consumer):
     """A poison message that keeps failing must not loop forever."""
     store, msg = FakeStore(failures=[RuntimeError("bug")]), FakeMessage(VALID, redelivered=True)

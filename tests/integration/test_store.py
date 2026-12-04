@@ -1,6 +1,7 @@
 """The write path ends in the same state as the reference model (eval/oracle.py) whatever order events arrive in."""
 
 import contextlib
+import json
 import random
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -155,10 +156,27 @@ async def test_undated_upsert_fills_a_row_that_only_has_a_strike_off(store, conn
     assert (company.company_name, company.status) == ("Placeholder Name", "struck_off")
 
 
-async def test_strike_off_wins_a_tie(store, conn):
-    await store.apply(upsert(minutes=5))
-    await store.apply(StruckOff("SYN-000001", T0 + timedelta(minutes=5)))
+@pytest.mark.parametrize("strike_off_first", [False, True])
+async def test_strike_off_wins_a_tie_in_either_order(store, conn, strike_off_first):
+    """Same source time for a profile and a strike-off. The database and the reference model must agree."""
+    at = (T0 + timedelta(minutes=5)).isoformat()
+    lines = [
+        json.dumps(
+            {
+                "type": "company-upserted",
+                "registrationNumber": "SYN-000001",
+                "updatedAt": at,
+                "data": {"companyName": "Acme Sdn. Bhd.", "natureOfBusiness": "Boutique hotel in Penang"},
+            }
+        ),
+        json.dumps({"type": "company-struck-off", "registrationNumber": "SYN-000001", "updatedAt": at}),
+    ]
+    if strike_off_first:
+        lines.reverse()
+    for line in lines:
+        await store.apply(parse(line))
     assert (await db.fetch_company(conn, "SYN-000001")).status == "struck_off"
+    assert fold(lines)[0]["SYN-000001"].status == "struck_off"
 
 
 async def test_identical_texts_share_one_cached_embedding(store, conn):

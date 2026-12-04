@@ -74,7 +74,7 @@ def create_app(database_url: str = config.DATABASE_URL) -> FastAPI:
     async def lifespan(app: FastAPI):
         try:  # create the schema if the consumer hasn't yet; don't refuse to start if Postgres is down
             async with await psycopg.AsyncConnection.connect(database_url, autocommit=True, connect_timeout=3) as conn:
-                await conn.execute(db.SCHEMA)
+                await db.apply_schema(conn)
         except psycopg.OperationalError as e:
             log.warning("Postgres unavailable at startup (%s); serving 503 until it is back", e.__class__.__name__)
         pool = AsyncConnectionPool(
@@ -109,10 +109,20 @@ def create_app(database_url: str = config.DATABASE_URL) -> FastAPI:
         log.warning("database unavailable: %s", exc.__class__.__name__)
         return error(503, "service_unavailable", "Similar companies are temporarily unavailable.")
 
+    @app.exception_handler(Exception)
+    async def internal_error(_: Request, exc: Exception):  # anything else: log it, keep the error shape
+        log.error("unhandled error", exc_info=exc)
+        return error(500, "internal_error", "Something went wrong on our side.")
+
     @app.get(
         "/companies/{registration_number}/similar",
         response_model=SimilarCompaniesResponse,
-        responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+        responses={
+            404: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+            503: {"model": ErrorResponse},
+        },
         summary="A company and its most similar companies, most similar first",
     )
     async def similar_companies(

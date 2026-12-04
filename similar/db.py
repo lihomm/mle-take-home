@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from pgvector.psycopg import register_vector_async
@@ -15,16 +16,29 @@ from similar.events import Event, StruckOff, Upsert
 SCHEMA = (Path(__file__).parent / "schema.sql").read_bytes()
 
 
+SCHEMA_LOCK = 7_310_552  # any fixed number; serialises schema creation across processes
+
+
 async def connect(url: str) -> AsyncConnection[DictRow]:
     """Open an autocommit connection with the schema applied and the vector type registered."""
     conn = await AsyncConnection[DictRow].connect(url, autocommit=True, row_factory=dict_row)
-    await prepare(conn)
+    try:
+        await apply_schema(conn)
+        await register_vector_async(conn)
+    except BaseException:
+        await conn.close()
+        raise
     return conn
 
 
-async def prepare(conn: AsyncConnection[DictRow]) -> None:
-    await conn.execute(SCHEMA)
-    await register_vector_async(conn)
+async def apply_schema(conn: AsyncConnection[Any]) -> None:
+    """Idempotent. `CREATE ... IF NOT EXISTS` can still fail when two sessions run it at the same moment (the
+    consumer and the API starting together on an empty database), so take a lock first."""
+    await conn.execute("SELECT pg_advisory_lock(%s)", (SCHEMA_LOCK,))
+    try:
+        await conn.execute(SCHEMA)
+    finally:
+        await conn.execute("SELECT pg_advisory_unlock(%s)", (SCHEMA_LOCK,))
 
 
 # --- write path ------------------------------------------------------------------------------------------------------
@@ -92,23 +106,24 @@ class Store:
                 return False
         text, source = embedding_text(event)
         h = text_hash(text)
-        async with self.conn.transaction():
-            vector = await self._embedding_for(text, h)
-            cur = await self.conn.execute(
-                UPSERT_SQL,
-                {
-                    "registration_number": event.registration_number,
-                    "company_name": event.company_name,
-                    "nature_of_business": event.nature_of_business,
-                    "industry": event.industry,
-                    "state": event.state,
-                    "updated_at": event.updated_at,
-                    "text_hash": h,
-                    "embedding_source": source,
-                    "embedding": vector,
-                },
-            )
-            return await cur.fetchone() is not None
+        # Embed first, outside any transaction (the first call may load the model). The upsert is one statement, so
+        # it commits on its own; if we crash in between, the redelivered event just finds the vector cached.
+        vector = await self._embedding_for(text, h)
+        cur = await self.conn.execute(
+            UPSERT_SQL,
+            {
+                "registration_number": event.registration_number,
+                "company_name": event.company_name,
+                "nature_of_business": event.nature_of_business,
+                "industry": event.industry,
+                "state": event.state,
+                "updated_at": event.updated_at,
+                "text_hash": h,
+                "embedding_source": source,
+                "embedding": vector,
+            },
+        )
+        return await cur.fetchone() is not None
 
     async def _embedding_for(self, text: str, h: str) -> np.ndarray:
         """Read-through cache keyed by (model, text hash)."""

@@ -14,6 +14,8 @@ import contextlib
 import logging
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import aio_pika
 import psycopg
@@ -51,11 +53,14 @@ class Consumer:
             if outcome is not NOT_WRITTEN:
                 self.stats[f"rejected:{reason}"] += 1
             return
+        except Exception as e:  # a parser bug must not crash the consumer and then crash it again on redelivery
+            await self._failed(message, e)
+            return
         changed = await self._write(message, lambda s: s.apply(event))
         if changed is not NOT_WRITTEN:
             self.stats["applied" if changed else "stale"] += 1
 
-    async def _write(self, message: AbstractIncomingMessage, write):
+    async def _write(self, message: AbstractIncomingMessage, write: Callable[[db.Store], Awaitable[Any]]) -> Any:
         """Run `write` against the store, retrying while Postgres is unavailable, then ack.
         Returns the write's result, or NOT_WRITTEN if the message was handed back to RabbitMQ or quarantined."""
         backoff = 0.5
@@ -65,7 +70,9 @@ class Consumer:
             except psycopg.OperationalError as e:
                 # Transient: Postgres down or connection lost. Keep the message unacked and retry with backoff.
                 log.warning("database unavailable (%s); retrying in %.1fs", e.__class__.__name__, backoff)
-                self.store = None
+                if self.store is not None:
+                    await self.store.conn.close()  # reconnect cleanly; don't leak a connection that is still open
+                    self.store = None
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, MAX_BACKOFF_S)
                 continue
